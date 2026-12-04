@@ -12,7 +12,7 @@
  *   2. Write the supplied context files into the local repository.
  *   3. Ask an LLM (key stays on this machine) for a sequence of SMALL edits.
  *   4. Apply each edit by actually typing into VS Code:
- *      - select a range, delete it visibly,
+ *      - drag across a range (or select it when there is no pointer), delete it visibly,
  *      - type the replacement character by character with delays,
  *      - occasionally backspace and retype,
  *      - save, and silently reconcile with the exact intended text.
@@ -28,14 +28,35 @@ const fs = require("fs");
 const path = require("path");
 const HumanInput = require("./human-input");
 const toolchains = require("./toolchains");
-const { TypingRhythm, adjacentKey } = require("./typing-rhythm");
+const { TypingRhythm, adjacentKey, planTypingSlips, planSyntaxFaults } = require("./typing-rhythm");
 const { planOutline } = require("./typing-plan");
+// Prefer the workspace package; friend installs get packages/code-generator under ./vendor.
+function loadCodeGenerator() {
+  try {
+    return require("@remote-typist/code-generator");
+  } catch (_) {
+    return require("./vendor/code-generator");
+  }
+}
+const CodeGen = loadCodeGenerator();
+const {
+  buildSystemPrompt,
+  buildChatPayload,
+  chatOnce,
+  chatText,
+  extractJson,
+  buildRepoTree,
+  summarizeFilesForModel,
+  generatePlan,
+  draftSolutionFiles,
+  DEFAULT_BASE_URL,
+  DEFAULT_MODEL,
+} = CodeGen;
 
 const SECRET_KEY = "remoteTypist.llmApiKey";
+const SUDO_SECRET = "remoteTypist.sudoPassword";
 const MAX_BODY_BYTES = 12 * 1024 * 1024;
 const MAX_FINISHED_JOBS = 20; // finished job records kept for late event readers
-const LLM_TIMEOUT_MS = 300_000; // models that reason before answering can take minutes
-const DEFAULT_BASE_URL = "https://integrate.api.nvidia.com/v1";
 // Tokens that ship as documentation placeholders never authenticate.
 const PLACEHOLDER_TOKENS = new Set(["", "CHANGE-ME"]);
 
@@ -202,6 +223,120 @@ function terminalPoint() {
   };
 }
 
+// Used only when the editor does not report a font size. A 14px monospace glyph is ~8.4px wide.
+const FALLBACK_CHAR_WIDTH = 8.4;
+const FALLBACK_GUTTER = 28;
+
+/**
+ * Glyph size for aiming at a column. `fontSize` gives the character width
+ * (about 0.6em for a monospace face). `lineHeight` is used as reported; when
+ * it is missing or 0, the line is about 1.35 times the font size. The gutter
+ * is the line-number digits plus one character of padding. The constants
+ * above remain only when the font size cannot be read.
+ */
+function readGlyphMetrics(editor) {
+  const options = editor && editor.options;
+  const fontSize = options ? Number(options.fontSize) : NaN;
+  const reportedLine = options ? Number(options.lineHeight) : NaN;
+  const haveFont = Number.isFinite(fontSize) && fontSize > 0;
+  const haveLine = Number.isFinite(reportedLine) && reportedLine > 0;
+  const charWidth = haveFont ? fontSize * 0.6 : FALLBACK_CHAR_WIDTH;
+  const lineHeight = haveLine ? reportedLine : (haveFont ? fontSize * 1.35 : null);
+  let gutter = FALLBACK_GUTTER;
+  if (haveFont) {
+    const lineCount = editor && editor.document ? Number(editor.document.lineCount) : NaN;
+    const digits = String(Math.max(1, Number.isFinite(lineCount) && lineCount > 0 ? Math.floor(lineCount) : 1)).length;
+    gutter = Math.round((digits + 1) * charWidth);
+  }
+  return { charWidth, lineHeight, gutter };
+}
+
+/**
+ * Approximate screen point for a 0-based document line inside the editor pane.
+ * Uses the window rectangle, configured editor offsets, and the visible range
+ * (when known) so a left-drag can aim near the real lines. Pass `rect` / `rng`
+ * in tests; live calls use the cached window rect.
+ *
+ * `along` is 0..1 across the text area (0 ≈ after the gutter, 1 ≈ far right).
+ * A numeric `column` aims at that glyph using the editor font metrics.
+ */
+function estimateEditorLinePoint(editor, line0, options = {}) {
+  const rect = options.rect || cachedRect;
+  if (!rect || !(rect.right > rect.left && rect.bottom > rect.top)) return null;
+  const rng = options.rng || Math.random;
+  const editorLeft = rect.left + cfg().get("mouse.editorOffsetX", 360);
+  const editorTop = rect.top + cfg().get("mouse.editorOffsetY", 220);
+  const terminalRatio = cfg().get("mouse.terminalRatio", 0.72);
+  const editorBottom = rect.top + (rect.bottom - rect.top) * terminalRatio - 36;
+  const editorRight = rect.right - 48;
+  const height = Math.max(80, editorBottom - editorTop);
+  const width = Math.max(120, editorRight - editorLeft);
+  const metrics = readGlyphMetrics(editor);
+
+  const visible = editor && editor.visibleRanges && editor.visibleRanges[0];
+  let visStart;
+  let lineHeight = metrics.lineHeight;
+  if (visible) {
+    visStart = visible.start.line;
+    if (lineHeight == null) {
+      const visEnd = Math.max(visible.end.line, visStart);
+      const rows = Math.max(1, visEnd - visStart + 1);
+      lineHeight = Math.max(14, Math.min(36, height / rows));
+    }
+  } else {
+    if (lineHeight == null) lineHeight = clampNumber(cfg().get("mouse.lineHeightPx", 22), 14, 36, 22);
+    visStart = Math.max(0, line0 - Math.floor((height / lineHeight) * 0.4));
+  }
+
+  // A column is a glyph on that line. Selection and typo fixes aim there with no jitter,
+  // so the press starts on the letters themselves instead of snapping onto them later.
+  const column = options.column == null ? null : Number(options.column);
+  const exact = options.exact === true || (column != null && Number.isFinite(column));
+  let x;
+  if (exact && column != null && Number.isFinite(column)) {
+    x = Math.round(editorLeft + metrics.gutter + Math.max(0, column) * metrics.charWidth);
+  } else {
+    const along = options.along == null ? 0.12 + rng() * 0.18 : Number(options.along);
+    x = Math.round(editorLeft + 24 + along * (width - 40) + (rng() - 0.5) * 10);
+  }
+  const y = Math.round(editorTop + (line0 - visStart + 0.45) * lineHeight + (exact ? 0 : (rng() - 0.5) * 4));
+  return {
+    x: Math.min(Math.max(x, rect.left + 8), rect.right - 8),
+    y: Math.min(Math.max(y, rect.top + 8), rect.bottom - 8),
+  };
+}
+
+/**
+ * Plan the two ends of a human press-and-drag that selects startLine0..endLine0.
+ * Single-line ranges drag mostly horizontally; multi-line ranges go down the gutter side.
+ */
+function planHighlightDrag(editor, startLine0, endLine0, options = {}) {
+  const same = startLine0 === endLine0;
+  const precise = options.startCharacter != null || options.endCharacter != null;
+  const startChar = precise ? Math.max(0, Math.floor(Number(options.startCharacter) || 0)) : null;
+  let endChar = precise ? Math.floor(Number(options.endCharacter)) : null;
+  if (precise && !(endChar > startChar)) endChar = startChar + 1;
+  const start = estimateEditorLinePoint(editor, startLine0, precise
+    ? { ...options, column: startChar, exact: true }
+    : {
+      ...options,
+      along: same ? 0.08 : 0.1 + (options.rng || Math.random)() * 0.12,
+    });
+  const end = estimateEditorLinePoint(editor, endLine0, precise
+    ? { ...options, column: endChar, exact: true }
+    : {
+      ...options,
+      along: same ? 0.55 + (options.rng || Math.random)() * 0.25 : 0.35 + (options.rng || Math.random)() * 0.3,
+    });
+  if (!start || !end) return null;
+  // Never aim both ends at the same pixel — a zero-length drag selects nothing.
+  if (start.x === end.x && start.y === end.y) {
+    end.x += same ? 48 : 12;
+    end.y += same ? 0 : Math.max(18, Math.round((endLine0 - startLine0) * 8));
+  }
+  return { start, end };
+}
+
 /** Entry names in a folder, exactly as stored (a missing folder is empty). */
 function listNames(dirAbs) {
   try {
@@ -303,7 +438,19 @@ async function createThroughExplorer(posixRel, root, opts, bus) {
           await vscode.commands.executeCommand("revealInExplorer", vscode.Uri.file(parentAbs));
         }
         await sleep(240 + Math.round(Math.random() * 200));
-        await mouseToExplorer(bus, isFile ? `new file ${name}` : `new folder ${name}`);
+        const parentRel = path.posix.dirname(targetRel);
+        await mouseToExplorer(bus, isFile ? `new file ${name}` : `new folder ${name}`, {
+          root,
+          rel: parentRel === "." ? "" : parentRel,
+        });
+        // Right-click the row. The context menu has no readable item coordinates,
+        // so if the name box does not open the New File command below is the fallback.
+        if (typeof humanInput.clickRight === "function") {
+          await humanInput.clickRight();
+          bus({ type: "mouse.click", area: "explorer", button: "right", path: targetRel });
+          await sleep(160);
+          if (typeof humanInput.key === "function") await humanInput.key("Escape");
+        }
 
         // New File / New Folder opens the name box in the tree.
         await vscode.commands.executeCommand(isFile ? "explorer.newFile" : "explorer.newFolder");
@@ -401,7 +548,11 @@ async function createFileVisibly(rel, root, opts, bus) {
       await sleep(180 + Math.round(Math.random() * 160));
     } catch (_) { /* view command unavailable: still create the file below */ }
     // The cursor goes to the file tree, where the new file is about to appear.
-    await mouseToExplorer(bus, `new file ${baseName}`);
+    const parentRel = path.posix.dirname(posixRel);
+    await mouseToExplorer(bus, `new file ${baseName}`, {
+      root,
+      rel: parentRel === "." ? "" : parentRel,
+    });
 
     // writeFile creates any missing parent folders, then the empty file.
     await vscode.workspace.fs.writeFile(uri, Buffer.from("", "utf8"));
@@ -434,21 +585,59 @@ function explorerPoint() {
 }
 
 /**
- * Move the cursor over the Explorer tree. It only hovers: a click at a fixed
- * offset could open whatever file happens to be under it.
+ * Screen point for a folder or file row in the Explorer, when the entry is a
+ * direct child we can list. Returns null when the row cannot be placed, so
+ * the caller keeps the fixed hover and never clicks a guessed coordinate.
  */
-async function mouseToExplorer(bus, reason) {
+function explorerRowPoint(root, rel, rect) {
+  const bounds = rect || cachedRect;
+  if (!bounds || !root || !rel) return null;
+  const posix = String(rel).split(path.sep).join("/");
+  const parentRel = path.posix.dirname(posix);
+  const name = path.posix.basename(posix);
+  if (!name || name === "." || name === "..") return null;
+  const parentAbs = !parentRel || parentRel === "."
+    ? root
+    : path.join(root, ...parentRel.split("/"));
+  let names;
+  try {
+    names = fs.readdirSync(parentAbs).filter((entry) => entry !== ".git" && !entry.startsWith("."));
+  } catch (_) {
+    return null;
+  }
+  names.sort((a, b) => a.localeCompare(b, "en"));
+  const index = names.indexOf(name);
+  if (index < 0) return null;
+  const rowHeight = 22;
+  const x = bounds.left + cfg().get("mouse.explorerOffsetX", 120);
+  const listTop = bounds.top + 88;
+  const y = Math.round(listTop + index * rowHeight + rowHeight / 2);
+  if (y < bounds.top + 8 || y > bounds.bottom - 8) return null;
+  return { x: Math.round(x), y };
+}
+
+/**
+ * Move the cursor over the Explorer tree. It only hovers: a click at a fixed
+ * offset could open whatever file happens to be under it. When `hint` names
+ * a folder whose row can be counted, the cursor goes to that row.
+ */
+async function mouseToExplorer(bus, reason, hint) {
   if (!humanInput || !humanInput.enabled) return;
   await decisionPause(bus, reason || "look at the explorer");
   await refreshRect();
-  const point = explorerPoint();
+  const row = hint && hint.root && hint.rel ? explorerRowPoint(hint.root, hint.rel) : null;
+  const point = row || explorerPoint();
   if (!point) return;
-  await humanInput.moveTo(
-    point.x + Math.round((Math.random() - 0.5) * 40),
-    point.y + Math.round((Math.random() - 0.5) * 120),
-    { speed: mouseSpeed() }
-  );
-  bus({ type: "mouse.move", area: "explorer", reason: reason || "" });
+  const jitterX = row ? Math.round((Math.random() - 0.5) * 12) : Math.round((Math.random() - 0.5) * 40);
+  const jitterY = row ? Math.round((Math.random() - 0.5) * 4) : Math.round((Math.random() - 0.5) * 120);
+  await humanInput.moveTo(point.x + jitterX, point.y + jitterY, { speed: mouseSpeed() });
+  bus({
+    type: "mouse.move",
+    area: "explorer",
+    reason: reason || "",
+    path: hint && hint.rel ? hint.rel : "",
+    row: Boolean(row),
+  });
 }
 
 /** After a failed command: go to the terminal, scroll back through the output, return to the prompt. */
@@ -544,15 +733,276 @@ async function mouseToTerminal(bus, reason) {
   bus({ type: "mouse.move", area: "terminal", reason: reason || "" });
 }
 
-async function scrollToLine(editor, line, bus, filePath) {
+async function scrollToLine(editor, line, bus, filePath, options = {}) {
   if (!humanInput || !humanInput.enabled || !editor.visibleRanges || !editor.visibleRanges.length) return;
   const visible = editor.visibleRanges[0];
   if (line >= visible.start.line && line <= visible.end.line) return;
   const delta = line - visible.start.line;
   const clicks = Math.sign(delta) * Math.max(1, Math.min(14, Math.round(Math.abs(delta) / 3)));
-  await mouseToEditor(bus, "scroll to target line", filePath);
+  // Aim near the target row before the wheel — never park at a random editor
+  // centre first (that looks like a teleport when Ask then drags the real line).
+  if (!options.alreadyAimed) {
+    await refreshRect();
+    const aimLine = Math.min(Math.max(line, visible.start.line), visible.end.line);
+    const aim = estimateEditorLinePoint(editor, aimLine, { along: 0.2 }) || editorPoint();
+    if (aim) {
+      await humanInput.moveTo(aim.x, aim.y, { speed: mouseSpeed() });
+      bus({ type: "mouse.move", area: "editor", reason: "aim before scroll", path: filePath || "" });
+    } else {
+      await mouseToEditor(bus, "scroll to target line", filePath);
+    }
+  }
   await humanInput.scroll(clicks);
   bus({ type: "mouse.scroll", path: filePath, clicks, delta });
+}
+
+/**
+ * Select lines the way a person does: bring them into view, glide once to the
+ * first line, left-button press-and-drag to the last line, release. Never park
+ * the cursor at a generic editor offset first — that caused a visible jump.
+ * The editor selection is then set exactly so a near-miss drag still highlights
+ * the right range. Falls back to API selection when OS input is off.
+ */
+async function selectLinesWithMouse(editor, startLine0, endLine0, bus, filePath) {
+  const doc = editor.document;
+  const from = new vscode.Position(startLine0, 0);
+  const to = doc.lineAt(endLine0).range.end;
+
+  // No OS pointer: the editor selection is the whole gesture, and it is the right range at once.
+  if (!humanInput || !humanInput.enabled) {
+    editor.selection = new vscode.Selection(from, to);
+    revealSelection(editor);
+    return { via: "api" };
+  }
+
+  // Wheel the lines into view first, then measure. revealRange before the pointer
+  // arrives makes the right lines pop into place and a later assignment snaps
+  // the highlight onto them halfway through the gesture.
+  await scrollToLine(editor, startLine0, bus, filePath);
+  if (endLine0 !== startLine0) {
+    await scrollToLine(editor, endLine0, bus, filePath, { alreadyAimed: true });
+  }
+  await sleep(80 + Math.round(Math.random() * 80));
+  await refreshRect();
+
+  const endCharacter = doc.lineAt(endLine0).text.length;
+  const drag = planHighlightDrag(editor, startLine0, endLine0, {
+    startCharacter: 0,
+    endCharacter,
+  });
+  if (!drag) {
+    editor.selection = new vscode.Selection(from, to);
+    revealSelection(editor);
+    return { via: "click-api" };
+  }
+
+  await decisionPause(bus, "choose the lines to point at");
+  await humanInput.moveTo(drag.start.x, drag.start.y, { speed: mouseSpeed() * 0.85 });
+  bus({ type: "mouse.move", area: "editor", reason: "anchor selection", path: filePath || "" });
+  await sleep(70 + Math.round(Math.random() * 90));
+
+  await humanInput.dragTo(drag.end.x, drag.end.y, {
+    speed: 0.42 + Math.random() * 0.22,
+    holdMs: 50 + Math.round(Math.random() * 70),
+    releaseMs: 55 + Math.round(Math.random() * 90),
+  });
+  bus({
+    type: "mouse.drag",
+    area: "editor",
+    reason: "select lines",
+    path: filePath || "",
+    startLine: startLine0 + 1,
+    endLine: endLine0 + 1,
+  });
+  // The drag is the selection. Assigning the range afterwards is what made the
+  // highlight jump onto the right lines in the middle of the gesture.
+  return { via: "drag", start: drag.start, end: drag.end };
+}
+
+function emit(bus, event) {
+  if (typeof bus === "function") bus(event);
+}
+
+function pointerReady() {
+  return !!(humanInput && humanInput.enabled);
+}
+
+function lineIsVisible(editor, line) {
+  const ranges = editor && editor.visibleRanges;
+  if (!ranges || !ranges.length) return false;
+  return ranges.some((range) => line >= range.start.line && line <= range.end.line);
+}
+
+function samePosition(a, b) {
+  return !!(a && b && a.line === b.line && a.character === b.character);
+}
+
+/** True when `ch` showed up at the caret. An unchanged buffer is a missed key. */
+function charLanded(before, after, offset, ch) {
+  if (ch === "\b") return after !== before && after.length < before.length;
+  if (after === before) return false;
+  const at = Math.max(0, Math.min(offset, before.length));
+  const head = before.slice(0, at);
+  if (!after.startsWith(head)) return true; // the buffer moved; do not type the character a second time
+  const tail = before.slice(at);
+  if (after.endsWith(tail)) {
+    const inserted = after.slice(head.length, after.length - tail.length);
+    if (ch === "\n") return inserted.includes("\n");
+    return inserted.includes(ch);
+  }
+  if (ch === "\n") return after.split("\n").length > before.split("\n").length;
+  return false;
+}
+
+/**
+ * The OS key is delivered before VS Code tells the extension host. Reading the
+ * document in that gap and typing the character again is what paints two
+ * glyphs for one key. Yield until the key shows up, and only then give up.
+ */
+async function osCharLanded(editor, before, offset, ch) {
+  for (let attempt = 0; attempt < 12; attempt++) {
+    if (charLanded(before, editor.document.getText(), offset, ch)) return true;
+    await sleep(16);
+  }
+  return charLanded(before, editor.document.getText(), offset, ch);
+}
+
+/**
+ * One editor character. With a pointer this is an OS key. If that key does not
+ * land, this backspaces nothing extra and types just that character through
+ * the editor command, then reports typing.key.missed. Without a pointer, or
+ * without the OS method, the editor command is the whole gesture.
+ */
+async function pressEditorChar(editor, ch, bus, rel) {
+  const api = async () => {
+    if (ch === "\b") await vscode.commands.executeCommand("deleteLeft");
+    else await vscode.commands.executeCommand("type", { text: ch });
+  };
+  const os = pointerReady() && editor && editor.document && (
+    (ch === "\n" || ch === "\t" || ch === "\b")
+      ? typeof humanInput.key === "function"
+      : typeof humanInput.typeChar === "function"
+  );
+  if (!os) {
+    await api();
+    return;
+  }
+  const before = editor.document.getText();
+  let offset = before.length;
+  try { offset = editor.document.offsetAt(editor.selection.active); } catch (_) { /* end of the buffer */ }
+  if (ch === "\n") await humanInput.key("Return");
+  else if (ch === "\t") await humanInput.key("Tab");
+  else if (ch === "\b") await humanInput.key("BackSpace");
+  else await humanInput.typeChar(ch);
+  if (await osCharLanded(editor, before, offset, ch)) return;
+  await api();
+  emit(bus, {
+    type: "typing.key.missed",
+    path: rel || "",
+    char: ch === "\n" ? "\\n" : ch === "\b" ? "\\b" : ch === "\t" ? "\\t" : ch,
+  });
+}
+
+/**
+ * Put the caret on `pos`. A pointer click that already landed is left alone,
+ * and a line already on screen is not revealed. One or two columns off on the
+ * same line are corrected with the arrow keys. Anything further is a miss:
+ * the selection is assigned only then.
+ */
+async function placeCaret(editor, pos, pointer, context) {
+  const bus = context && context.bus;
+  const rel = (context && context.rel) || "";
+  const visible = lineIsVisible(editor, pos.line);
+  if (pointer && humanInput) {
+    await refreshRect();
+    const point = estimateEditorLinePoint(editor, pos.line, { column: pos.character, exact: true });
+    if (point) {
+      if (typeof humanInput.focus === "function") {
+        try { await humanInput.focus(); } catch (_) { /* the click still aims */ }
+      }
+      await humanInput.moveTo(point.x, point.y, { speed: mouseSpeed() * 0.8 });
+      emit(bus, { type: "mouse.move", area: "editor", reason: (context && context.reasonMove) || "place the caret", path: rel });
+      await humanInput.click();
+      emit(bus, { type: "mouse.click", area: "editor" });
+    }
+    if (samePosition(editor.selection.active, pos)) {
+      if (!visible) revealSelection(editor);
+      return;
+    }
+    const active = editor.selection.active;
+    if (active && active.line === pos.line && typeof humanInput.key === "function") {
+      const delta = active.character - pos.character;
+      if (delta !== 0 && Math.abs(delta) <= 2) {
+        const name = delta > 0 ? "Left" : "Right";
+        for (let n = 0; n < Math.abs(delta); n++) await humanInput.key(name);
+        if (samePosition(editor.selection.active, pos)) {
+          if (!visible) revealSelection(editor);
+          return;
+        }
+      }
+    }
+    emit(bus, {
+      type: "mouse.miss",
+      area: "editor",
+      path: rel,
+      line: pos.line + 1,
+      character: pos.character,
+    });
+  }
+  editor.selection = new vscode.Selection(pos, pos);
+  if (!visible) revealSelection(editor);
+}
+
+/**
+ * Select `from`..`to` for a delete. With a pointer this is a left-button drag
+ * from the first glyph to the last, and the editor selection is NOT assigned
+ * afterwards — the drag is the selection. Without a pointer, the API selection
+ * is the whole gesture.
+ * Returns true when a non-empty selection is in place.
+ */
+async function selectSpan(editor, from, to, pointer, context) {
+  const bus = context && context.bus;
+  const rel = (context && context.rel) || "";
+  if (!pointer) {
+    editor.selection = new vscode.Selection(from, to);
+    revealSelection(editor);
+    return !editor.selection.isEmpty;
+  }
+  if (editor.visibleRanges && editor.visibleRanges.length && bus) {
+    await scrollToLine(editor, from.line, bus, rel);
+    if (to.line !== from.line) await scrollToLine(editor, to.line, bus, rel, { alreadyAimed: true });
+  }
+  await refreshRect();
+  const drag = planHighlightDrag(editor, from.line, to.line, {
+    startCharacter: from.character,
+    endCharacter: to.character,
+  });
+  if (!drag || !humanInput) return false;
+  await humanInput.moveTo(drag.start.x, drag.start.y, { speed: mouseSpeed() * 0.85 });
+  emit(bus, {
+    type: "mouse.move",
+    area: "editor",
+    reason: (context && context.reasonMove) || "point at the text",
+    path: rel,
+  });
+  await sleep(jitter((((context && context.opts) || {}).typingDelayMs || 48) * 2));
+  await humanInput.dragTo(drag.end.x, drag.end.y, {
+    speed: 0.34 + Math.random() * 0.16,
+    holdMs: 45,
+    releaseMs: 55,
+  });
+  emit(bus, {
+    type: "mouse.drag",
+    area: "editor",
+    reason: (context && context.reasonDrag) || "select the text",
+    path: rel,
+    startLine: from.line + 1,
+    endLine: to.line + 1,
+  });
+  await sleep(jitter((((context && context.opts) || {}).typingDelayMs || 48) * 2));
+  // The drag is the selection. Assigning editor.selection here is the snap
+  // that puts a highlight on letters the pointer never touched.
+  return !editor.selection.isEmpty;
 }
 
 async function nudgeMouse(bus, filePath) {
@@ -588,6 +1038,7 @@ function publish(jobId, event) {
   const payload = Object.assign({ at: new Date().toISOString() }, event);
   if (record) {
     record.events.push(payload);
+    payload.seq = record.events.length;
     record.status = event.type === "job.done" ? event.status : record.status;
   }
   const line = `data: ${JSON.stringify(payload)}\n\n`;
@@ -817,7 +1268,9 @@ async function handleRequest(req, res) {
     const set = subscribers.get(jobId) || new Set();
     set.add(res);
     subscribers.set(jobId, set);
-    req.on("close", () => set.delete(res));
+    req.on("close", () => {
+      set.delete(res);
+    });
     return;
   }
 
@@ -945,378 +1398,83 @@ function stopServer() {
 }
 
 /* ------------------------------------------------------------------ */
-/* LLM planning (runs on the friend's computer)                       */
+/* LLM planning — shared @remote-typist/code-generator; VS Code applies steps */
 /* ------------------------------------------------------------------ */
 
-/*
- * The planning prompt is assembled from three parts so that the scripted
- * "first attempt fails" section is only sent when that option is actually on
- * (options.requireFailThenPass). The reply's "commentary" field is a short
- * note written for the person following the session — it is narration, not
- * the model's private reasoning, and is named accordingly.
- */
-const PROMPT_ROLE = `You are a senior software engineer sitting in front of VS Code on the user's machine.
-
-The "problem" field is a real product/task brief from a teammate. Treat it as requirements only.
-
-"commentary" is a short note for the person following along. It explains the design, not just the actions: the approach I am taking, why I chose it over the obvious alternative, and what I am wary of (an edge case, a contract, a trade-off). It must read like a senior engineer talking through the work at the keyboard: complete first-person sentences, concrete file/symbol names, honest doubt.
-Example tone: "I'm putting the normalisation in one pure function so the tests can hit it directly. A single regex replace is enough here; splitting on separators would need a second pass for leading and trailing hyphens. Non-strings return an empty string instead of throwing, because callers pass form values straight through."
-No telegraphic chips. No hype. Prefer 3-5 full sentences.
-
-Write code the way a senior would ship it:
-  - ALWAYS explore before editing: use repoTree + currentFiles; say what you inspected in commentary.
-  - Prefer small surgical patches (about 5-20 lines). Do not dump whole files when real code already exists.
-  - Structure: clear names, early returns / guard clauses, handle empty and bad input explicitly, avoid clever one-liners that hide bugs.
-  - Work in the language the brief or the repo calls for, and match its module style, naming conventions and existing formatting.
-  - Tests should cover happy path AND at least one awkward case (empty, punctuation, type edge) — not a single toy assert.
-  - Comment for the reviewer. Give each public function, class and module a short doc comment in the language's own style (JSDoc, Javadoc/KDoc, XML doc comments, docstrings, Go doc comments): what it does and any contract the signature does not show. Inside a body, add a brief comment only where the reason is not obvious — say why, not what. One or two lines each; never restate the code; no commented-out code.
-  - Create missing source/tests/build manifests when the brief requires them, using the language's standard layout so the host can detect how to build and test: package.json scripts (JavaScript/TypeScript), pom.xml or build.gradle(.kts) with JUnit (Java/Kotlin), a .csproj plus an xUnit test project (C#/.NET), CMakeLists.txt with enable_testing() and add_test() (C/C++), go.mod with _test.go files (Go), Cargo.toml (Rust), pyproject.toml or requirements.txt with pytest (Python), and the equivalent standard manifest for any other language.
-  - The "verification" field lists the toolchains the host detected and the exact build/test commands it will run. If they are empty, the manifest you write decides them.
-  - If toolchain/deps are missing, say so and rely on setup — do not pretend.
-  - After edits, verify. On failure: read the error, undo or narrow the fix, don't pile patches.
-  - Keep steps few (1-3).`;
-
-// Sent only when options.requireFailThenPass is on: the scripted demo arc.
-const PROMPT_SCRIPTED_FAILURE = `Never treat host session rules (typo once, fail once, then green) as part of the user's problem text.
-Do not paste those host rules into "commentary" or into code comments.
-
-Host-enforced session shape (do NOT put this in the user's problem text; follow silently):
-  1. First implementation pass MUST leave one real behavioral bug so build/test fails once (wrong edge case, bad export, off-by-one, missing guard). A typing typo may also be injected by the host.
-  2. Set "done": false on that first pass.
-  3. Second pass: fix the bug properly, strengthen the test if needed, set "done": true, expect green.
-When previousRound already shows a failure, fix it for real and set "done": true. Never claim success on the first verify.`;
-
-const PROMPT_FORMAT = `Return ONLY one JSON object. No markdown fences. No text before or after the JSON.
-JSON must be strict: double quotes only (never single quotes), and put newlines inside "text" as \\n.
-Shape:
-{
-  "commentary": "Two to four complete first-person sentences about what I am doing and why.",
-  "steps": [
-    {
-      "file": "repo-relative/path.ext",
-      "startLine": 10,
-      "endLine": 12,
-      "text": "replacement text (empty string means delete the range)",
-      "reason": "one or two first-person sentences: the design decision behind this edit and why",
-      "undoBefore": 0
-    }
-  ],
-  "highlights": [],
-  "done": false,
-  "finalMessage": ""
-}
-
-Rules:
-  - startLine and endLine are 1-based and INCLUSIVE.
-  - "undoBefore": n means press Ctrl+Z n times before this step (use when correcting your own previous edit).
-  - Never rewrite a whole file in one step unless the file is tiny.
-  - "highlights" is normally an empty list. Only when previousRound says the operator changed the requirement, list up to two places in EXISTING files that the change is about, as { "file": "...", "startLine": 1, "endLine": 3, "note": "one sentence said while pointing at it" }. They are shown to the person following before you edit.
-  - If build/test output is provided, fix exactly what failed.
-  - Set "done": true only when you expect build and tests to pass and the problem is solved.`;
-
-/** The planning system prompt; the scripted-failure section is included only when asked for. */
-function buildSystemPrompt(scriptedFailure = true) {
-  return [PROMPT_ROLE, scriptedFailure ? PROMPT_SCRIPTED_FAILURE : "", PROMPT_FORMAT].filter(Boolean).join("\n\n");
-}
-
-function stripCodeFences(text) {
-  let s = String(text || "").trim();
-  const fenced = s.match(/```(?:json|JSON)?\s*([\s\S]*?)```/);
-  if (fenced) s = fenced[1].trim();
-  return s;
-}
-
-function extractBalancedObjects(text) {
-  const out = [];
-  let depth = 0;
-  let start = -1;
-  let inString = false;
-  let escape = false;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (inString) {
-      if (escape) escape = false;
-      else if (ch === "\\") escape = true;
-      else if (ch === "\"") inString = false;
-      continue;
-    }
-    if (ch === "\"") {
-      inString = true;
-      continue;
-    }
-    if (ch === "{") {
-      if (depth === 0) start = i;
-      depth += 1;
-    } else if (ch === "}" && depth > 0) {
-      depth -= 1;
-      if (depth === 0 && start >= 0) {
-        out.push(text.slice(start, i + 1));
-        start = -1;
-      }
-    }
-  }
-  return out;
-}
-
-function repairLooseJson(raw) {
-  let s = String(raw || "");
-  // Common model mistake: 'string' instead of "string" for values.
-  s = s.replace(/:\s*'((?:\\'|[^'])*)'/g, (_, inner) => `: ${JSON.stringify(inner.replace(/\\'/g, "'"))}`);
-  // Trailing commas before } or ]
-  s = s.replace(/,\s*([}\]])/g, "$1");
-  return s;
-}
-
-function parseJsonCandidate(raw) {
-  const attempts = [String(raw || ""), repairLooseJson(raw)];
-  let lastErr = null;
-  for (const attempt of attempts) {
-    try {
-      return JSON.parse(attempt);
-    } catch (err) {
-      lastErr = err;
-    }
-  }
-  throw lastErr || new Error("JSON parse failed");
-}
-
-function extractJson(text) {
-  const trimmed = stripCodeFences(text);
-  try {
-    return parseJsonCandidate(trimmed);
-  } catch (_) { /* try balanced objects below */ }
-
-  const candidates = extractBalancedObjects(trimmed);
-  let lastErr = null;
-  for (const raw of candidates) {
-    try {
-      const parsed = parseJsonCandidate(raw);
-      if (parsed && typeof parsed === "object" && Array.isArray(parsed.steps)) return parsed;
-    } catch (err) {
-      lastErr = err;
-    }
-  }
-  for (const raw of candidates.slice().reverse()) {
-    try {
-      return parseJsonCandidate(raw);
-    } catch (err) {
-      lastErr = err;
-    }
-  }
-  const preview = trimmed.slice(0, 240).replace(/\s+/g, " ");
-  throw new Error(`LLM did not return JSON${lastErr ? ` (${lastErr.message})` : ""}: ${preview}`);
-}
-
-function messageText(message) {
-  if (!message || typeof message !== "object") return "";
-  // Some gateways return content as a list of parts instead of one string.
-  const content = Array.isArray(message.content)
-    ? message.content.map((part) => (part && typeof part.text === "string" ? part.text : "")).join("")
-    : message.content;
-  const parts = [content, message.reasoning_content, message.reasoning];
-  return parts
-    .map((p) => (typeof p === "string" ? p : ""))
-    .filter(Boolean)
-    .join("\n")
-    .trim();
-}
-
-/**
- * One POST to {baseUrl}/chat/completions.
- * Returns { text, finishReason, refusal, usage, maxTokens } — the finish reason
- * and token usage are kept because they are the only way to tell *why* a reply
- * came back empty.
- */
-async function chatOnce(baseUrl, apiKey, body) {
-  const call = (payload) => fetch(`${baseUrl}/chat/completions`, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify(payload),
-    // A hung provider must not hold the single job slot forever.
-    signal: AbortSignal.timeout(LLM_TIMEOUT_MS),
+/** VS Code runtime wrapper: injects surface + configured baseUrl/model. */
+async function askLLM(args) {
+  return generatePlan({
+    ...args,
+    surface: "vscode",
+    baseUrl: args.baseUrl || cfg().get("baseUrl", DEFAULT_BASE_URL),
+    model: args.model || cfg().get("model", DEFAULT_MODEL),
   });
-
-  let response = await call(body);
-  if (response.status === 400 && body.response_format) {
-    const withoutJsonMode = Object.assign({}, body);
-    delete withoutJsonMode.response_format;
-    response = await call(withoutJsonMode);
-  }
-  if (!response.ok) {
-    throw new Error(`LLM request failed: ${response.status} ${await response.text()}`);
-  }
-  const result = await response.json();
-  const choice = (result.choices && result.choices[0]) || {};
-  return {
-    text: messageText(choice.message),
-    finishReason: String(choice.finish_reason || ""),
-    refusal: choice.message && choice.message.refusal ? String(choice.message.refusal) : "",
-    usage: result.usage || {},
-    maxTokens: body.max_tokens,
-  };
-}
-
-/** Why a reply had no text, in words the operator can act on. */
-function describeEmptyReply(reply, model) {
-  const used = reply.usage && reply.usage.completion_tokens;
-  const detail = [
-    `finish_reason=${reply.finishReason || "none"}`,
-    used != null ? `completion_tokens=${used}` : "",
-    `max_tokens=${reply.maxTokens}`,
-    `model=${model}`,
-  ].filter(Boolean).join(", ");
-  if (reply.finishReason === "length") {
-    return `The model used its whole reply allowance on reasoning and wrote no answer (${detail}). Use a lighter model or a smaller task.`;
-  }
-  if (reply.refusal || /refus|content_filter|safety/i.test(reply.finishReason)) {
-    return `The model declined this request and returned no text (${detail})${reply.refusal ? `: ${reply.refusal.slice(0, 300)}` : ""}.`;
-  }
-  return `The model returned an empty reply (${detail}).`;
-}
-
-/**
- * Ask for a completion and insist on some text back. Models that reason before
- * answering count that reasoning against max_tokens; if it used the whole
- * allowance, ask once more with twice the room. Any other empty reply is an
- * error that says what the provider reported.
- */
-async function chatText(baseUrl, apiKey, payload, messages) {
-  const body = Object.assign({}, payload, { messages });
-  let reply = await chatOnce(baseUrl, apiKey, body);
-  if (!reply.text && reply.finishReason === "length") {
-    const roomier = Math.min(Number(payload.max_tokens) * 2, 32000);
-    if (roomier > payload.max_tokens) {
-      reply = await chatOnce(baseUrl, apiKey, Object.assign({}, body, { max_tokens: roomier }));
-    }
-  }
-  if (!reply.text) throw new Error(describeEmptyReply(reply, payload.model));
-  return reply;
-}
-
-function buildRepoTree(files) {
-  const paths = (files || []).map((f) => f.path).filter(Boolean).sort();
-  if (!paths.length) return "(empty workspace — you will create the first files)";
-  return paths.map((p) => `- ${p}`).join("\n");
-}
-
-function summarizeFilesForModel(files) {
-  return (files || []).map((f) => {
-    const content = String(f.content || "");
-    const lines = content === "" ? 0 : content.split("\n").length;
-    return {
-      path: f.path,
-      lines,
-      empty: !content.trim(),
-      stub: /TODO|implement/i.test(content) && lines <= 8,
-      content: content.length > 24_000 ? `${content.slice(0, 24_000)}\n/* … truncated for planning … */` : content,
-    };
-  });
-}
-
-function clampPlanSteps(plan, files) {
-  const byPath = new Map((files || []).map((f) => [f.path, f]));
-  const steps = Array.isArray(plan.steps) ? plan.steps : [];
-  plan.steps = steps.filter((step) => {
-    if (!step || !step.file) return false;
-    const existing = byPath.get(step.file);
-    if (!existing) return true;
-    const lineCount = String(existing.content || "").split("\n").length;
-    const start = Number(step.startLine || 1);
-    const end = Number(step.endLine == null ? start : step.endLine);
-    const spansWhole = start <= 1 && end >= Math.max(1, lineCount);
-    const nontrivial = String(existing.content || "").trim().length > 80 && lineCount > 8
-      && !/TODO|implement/i.test(existing.content);
-    if (spansWhole && nontrivial) {
-      // Drop blind whole-file rewrites of real code; force a tighter plan next round via feedback.
-      return false;
-    }
-    return true;
-  });
-  return plan;
-}
-
-/**
- * Build the /chat/completions request body for the configured provider.
- * The endpoint is OpenAI-compatible everywhere, but providers differ in which
- * optional fields they accept:
- *
- *   - Anthropic (api.anthropic.com/v1): current Claude models reject a custom
- *     `temperature`, and `response_format: json_object` is refused outright,
- *     so neither is sent. The plan still comes back as JSON because the system
- *     prompt demands it and extractJson() parses it. Thinking is on by default
- *     and counts toward max_tokens, hence the larger limit.
- *   - NVIDIA NIM: json_object mode is unreliable; thinking is switched off.
- *   - Everyone else: temperature plus json_object mode (dropped on a 400).
- */
-function buildChatPayload(baseUrl, model, messages) {
-  const isNvidia = /integrate\.api\.nvidia\.com/i.test(baseUrl) || /^nvidia\//i.test(String(model));
-  const isAnthropicHost = /\/\/api\.anthropic\.com(?:[/:]|$)/i.test(baseUrl);
-  // Claude served through another gateway, e.g. "anthropic/claude-sonnet-5-5".
-  const isClaudeModel = /(?:^|\/)claude-/i.test(String(model));
-
-  const payload = { model, max_tokens: isAnthropicHost || isClaudeModel ? 16000 : 8192, messages };
-  if (!isAnthropicHost && !isClaudeModel) payload.temperature = 0.2;
-
-  if (isNvidia) {
-    // Keep Nemotron focused on the JSON plan instead of long reasoning traces.
-    payload.chat_template_kwargs = { enable_thinking: false };
-  } else if (!isAnthropicHost) {
-    payload.response_format = { type: "json_object" };
-  }
-  return payload;
-}
-
-async function askLLM({ problem, files, feedback, round, maxRounds, apiKey, baseUrl: baseUrlOverride, model: modelOverride, repoTree, verification, scriptedFailure }) {
-  const baseUrl = (baseUrlOverride || cfg().get("baseUrl", DEFAULT_BASE_URL)).replace(/\/$/, "");
-  const model = modelOverride || cfg().get("model", "nvidia/nemotron-3.5-lightning-30b-a3b");
-  const systemPrompt = buildSystemPrompt(scriptedFailure !== false);
-  const userPayload = JSON.stringify({
-    problem,
-    repoTree: repoTree || buildRepoTree(files),
-    verification: verification || null,
-    currentFiles: summarizeFilesForModel(files),
-    previousRound: feedback || null,
-    round,
-    maxRounds,
-    planningRules: [
-      "Inspect repoTree and currentFiles before deciding edits.",
-      "Prefer surgical patches over whole-file rewrites.",
-      "Mention the files you surveyed in commentary.",
-    ],
-  });
-  const payload = buildChatPayload(baseUrl, model, [
-    { role: "system", content: systemPrompt },
-    { role: "user", content: userPayload },
-  ]);
-
-  const once = async (messages) => (await chatText(baseUrl, apiKey, payload, messages)).text;
-
-  let content = await once(payload.messages);
-  let plan;
-  try {
-    plan = extractJson(content);
-  } catch (err) {
-    content = await once([
-      { role: "system", content: systemPrompt },
-      { role: "user", content: userPayload },
-      { role: "assistant", content: String(content || "").slice(0, 6000) },
-      {
-        role: "user",
-        content: `Your previous reply was not valid strict JSON (${err.message}). Reply again with ONLY one JSON object. Double quotes only. Escape newlines in "text" as \\n. Include a "steps" array.`,
-      },
-    ]);
-    plan = extractJson(content);
-  }
-  if (!Array.isArray(plan.steps)) throw new Error("LLM plan has no steps array");
-  return clampPlanSteps(plan, files);
 }
 
 /* ------------------------------------------------------------------ */
 /* typing engine — this is the "human hands"                          */
 /* ------------------------------------------------------------------ */
+
+/** Move the caret to `column` on its current line. Returns false if it would leave the line. */
+async function moveCaretToColumn(editor, column) {
+  const line = editor.selection.active.line;
+  for (let guard = 0; guard < 1000; guard++) {
+    const current = editor.selection.active;
+    if (current.line !== line) return false;
+    if (current.character === column) return true;
+    if (current.character < column) await vscode.commands.executeCommand("cursorRight");
+    else await vscode.commands.executeCommand("cursorLeft");
+    const next = editor.selection.active;
+    if (next.line !== line || next.character === current.character) return false;
+  }
+  return editor.selection.active.line === line && editor.selection.active.character === column;
+}
+
+/**
+ * The editor already wrote `upcoming` on the next line and indented the blank
+ * line in between. Backspace that indent, pull the closer up, then backspace
+ * or type only the whitespace that still disagrees.
+ */
+async function adoptInsertedCloser(editor, indentChars, upcoming) {
+  for (let n = 0; n < indentChars; n++) {
+    await vscode.commands.executeCommand("deleteLeft");
+  }
+  await vscode.commands.executeCommand("deleteRight");
+  const line = editor.selection.active.line;
+  const text = () => editor.document.lineAt(line).text;
+  if (text().trim() !== upcoming.trim()) return false;
+
+  const core = upcoming.trim();
+  const wantLead = upcoming.length - upcoming.trimStart().length;
+  const haveLead = text().length - text().trimStart().length;
+  if (haveLead !== wantLead) {
+    if (haveLead > wantLead) {
+      if (!(await moveCaretToColumn(editor, haveLead - wantLead))) return false;
+      for (let n = 0; n < haveLead - wantLead; n++) await vscode.commands.executeCommand("deleteLeft");
+    } else if (!(await moveCaretToColumn(editor, 0))) {
+      return false;
+    } else {
+      for (const ch of upcoming.slice(haveLead, wantLead)) {
+        await vscode.commands.executeCommand("type", { text: ch });
+      }
+    }
+  }
+  if (!text().endsWith(core) && text().trim() !== core) return false;
+  const wantTrail = upcoming.length - upcoming.trimEnd().length;
+  const haveTrail = text().length - text().trimEnd().length;
+  if (haveTrail !== wantTrail) {
+    if (!(await moveCaretToColumn(editor, text().length))) return false;
+    if (haveTrail > wantTrail) {
+      for (let n = 0; n < haveTrail - wantTrail; n++) await vscode.commands.executeCommand("deleteLeft");
+    } else {
+      for (const ch of upcoming.slice(upcoming.trimEnd().length)) {
+        await vscode.commands.executeCommand("type", { text: ch });
+      }
+    }
+  }
+  if (text() !== upcoming) return false;
+  return moveCaretToColumn(editor, upcoming.length);
+}
 
 /**
  * After Enter, bring what the editor did on its own in line with what is about
@@ -1324,13 +1482,14 @@ async function askLLM({ problem, files, feedback, round, maxRounds, apiKey, base
  *
  *   - The editor auto-indents the new line (and continues a doc comment with
  *     " * "). If that is exactly how the next line starts, those characters
- *     are not typed again; if it is something else, it is removed first.
+ *     are not typed again; if it is something else, it is removed with backspace.
  *   - Typing "{" makes the editor add "}" itself, and Enter between the two
  *     pushes that "}" onto the line below. When the text reaches its own
- *     closing line, the caret simply steps onto the one already there.
+ *     closing line, the blank line is backspaced away and the caret steps onto
+ *     the closer already there.
  *
- * Returns the index in `textStr` to continue typing from. Purely cosmetic: the
- * caller reconciles the buffer with the intended text afterwards either way.
+ * Returns the index in `textStr` to continue typing from. The caller still
+ * reconciles the buffer with the intended text afterwards.
  */
 async function settleAfterNewline(editor, textStr, index, state) {
   try {
@@ -1343,21 +1502,18 @@ async function settleAfterNewline(editor, textStr, index, state) {
     const isCloserLine = /^\s*(?:[)}\]]+[;,]?|\*\/)\s*$/.test(upcoming);
     if (state.pendingClosers > 0 && isCloserLine && !lineText.trim() && pos.line + 1 < doc.lineCount
       && doc.lineAt(pos.line + 1).text.trim() === upcoming.trim()) {
-      const range = new vscode.Range(new vscode.Position(pos.line, 0), doc.lineAt(pos.line + 1).range.end);
-      await editor.edit((builder) => builder.replace(range, upcoming));
-      const end = new vscode.Position(pos.line, upcoming.length);
-      editor.selection = new vscode.Selection(end, end);
-      state.pendingClosers--;
-      return index + upcoming.length;
+      if (await adoptInsertedCloser(editor, pos.character, upcoming)) {
+        state.pendingClosers--;
+        return index + upcoming.length;
+      }
     }
 
-    const have = lineText.slice(0, pos.character);
+    const have = lineText.slice(0, editor.selection.active.character);
     if (have) {
       if (upcoming.startsWith(have)) return index + have.length; // already there: do not type it twice
       if (/^[\s*/#-]*$/.test(have)) {
-        await editor.edit((builder) => builder.delete(new vscode.Range(new vscode.Position(pos.line, 0), pos)));
-        const home = new vscode.Position(pos.line, 0);
-        editor.selection = new vscode.Selection(home, home);
+        const extra = editor.selection.active.character;
+        for (let n = 0; n < extra; n++) await vscode.commands.executeCommand("deleteLeft");
       }
     }
   } catch (_) { /* cosmetic only */ }
@@ -1371,67 +1527,94 @@ async function typeText(editor, text, opts, bus, rel) {
   const state = { pendingClosers: 0 };
   const unnoticed = []; // slips left in the text for now: { index in textStr, wrong }
   let emitted = 0;
-  // One deliberate typo per job (senior catch-and-fix), then continue with intended text.
-  const typoAt = !opts._typoDone && opts.forceTypoOnce !== false && textStr.length >= 8
-    ? Math.min(Math.max(3, Math.floor(textStr.length * 0.35)), textStr.length - 2)
-    : -1;
+  const chunkSize = Math.max(1, Math.floor(Number(opts.chunkChars)) || 1);
+  // Dense human slips: ~5–6 caught at once per 10 lines, ~1 left until the pre-build read-back.
+  if (!opts._slipBudget) opts._slipBudget = { immediate: 0, deferred: 0 };
+  const slipsOn = opts.humanize !== false && opts.forceTypoOnce !== false && chunkSize === 1;
+  const deferSlips = !!(opts._pendingReview && opts.deferTypos !== false);
+  const plan = slipsOn
+    ? planTypingSlips(textStr, {
+      rng: Math.random,
+      humanize: true,
+      defer: deferSlips,
+      budget: opts._slipBudget,
+    })
+    : { immediate: new Set(), deferred: new Set() };
+  const syntax = slipsOn
+    ? planSyntaxFaults(textStr, {
+      rng: Math.random,
+      humanize: true,
+      defer: deferSlips,
+      budget: opts._slipBudget,
+    })
+    : new Map();
+
+  if (pointerReady() && live) {
+    try { if (typeof humanInput.focus === "function") await humanInput.focus(); } catch (_) { /* still type */ }
+    try { if (typeof humanInput.key === "function") await humanInput.key("Escape"); } catch (_) { /* no suggestion open */ }
+  }
 
   for (let i = 0; i < textStr.length; ) {
     if (opts.jobId) {
       await waitIfPaused(opts.jobId);
       if (shouldStopWork(opts.jobId)) return;
     }
-    if (i === typoAt && !opts._typoDone) {
-      const correct = textStr[i];
-      const wrong = correct === "d" ? "s" : correct === "e" ? "w" : /[a-z]/i.test(correct) ? "x" : correct;
-      opts._typoDone = true;
-      bus({ type: "typing.typo", path: rel, wrong, correct });
-      await vscode.commands.executeCommand("type", { text: wrong });
-      await sleep(rhythm.delayFor(wrong) + 180);
-      await vscode.commands.executeCommand("deleteLeft");
-      await sleep(rhythm.delayFor("\b"));
-      bus({ type: "typing.typo.fixed", path: rel, correct });
-    }
 
     // Speed can be changed from the operator's machine mid-job; re-read it every keystroke.
     rhythm.setBase(opts.typingDelayMs);
-    const chunkSize = Math.max(1, Math.floor(Number(opts.chunkChars)) || 1);
 
-    // Now and then a finger lands on the neighbouring key. A letter or two may
-    // follow before it is noticed; then it is backspaced and typed again.
-    // Letters only, so auto-closing brackets and auto-indent are never involved.
-    if (chunkSize === 1 && i !== typoAt && rhythm.shouldSlip(textStr[i], textStr[i - 1])) {
-      // Not every slip is noticed on the spot. Some stay in the text and are caught
-      // when the code is read back before it is run (reviewPendingTypos). Only inside
-      // a job, which is what carries the list of files still to be read back.
-      const wrongKey = adjacentKey(textStr[i]);
-      if (opts._pendingReview && opts.deferTypos !== false && wrongKey !== textStr[i]
-        && unnoticed.length < MAX_UNNOTICED_PER_PASS && Math.random() < UNNOTICED_SHARE) {
-        await vscode.commands.executeCommand("type", { text: wrongKey });
+    // A punctuation swap that does not parse. Left in the file until the read-back before build.
+    if (chunkSize === 1 && syntax.has(i)) {
+      const fault = syntax.get(i);
+      await pressEditorChar(live, fault.wrong, bus, rel);
+      unnoticed.push({ index: i, wrong: fault.wrong });
+      bus({ type: "typing.syntax", path: rel, wrong: fault.wrong, correct: fault.right });
+      i += 1;
+      emitted += 1;
+      await sleep(rhythm.delayFor(fault.wrong, textStr[i]));
+      continue;
+    }
+
+    // Neighbouring-key miss. Letters only, so auto-closing brackets stay out of it.
+    if (chunkSize === 1 && (plan.immediate.has(i) || plan.deferred.has(i))) {
+      const correct = textStr[i];
+      const wrongKey = adjacentKey(correct);
+      if (wrongKey !== correct && plan.deferred.has(i)) {
+        // Left in the buffer; reviewPendingTypos fixes it before build/test.
+        await pressEditorChar(live, wrongKey, bus, rel);
         unnoticed.push({ index: i, wrong: wrongKey });
+        bus({ type: "typing.typo", path: rel, wrong: wrongKey, correct, deferred: true });
         i += 1;
         emitted += 1;
         await sleep(rhythm.delayFor(wrongKey, textStr[i]));
         continue;
       }
-      let typed = 1;
-      await vscode.commands.executeCommand("type", { text: wrongKey });
-      await sleep(rhythm.delayFor(textStr[i], textStr[i + 1]));
-      while (typed < 3 && /^[a-z]$/i.test(textStr[i + typed] || "") && Math.random() < 0.45) {
-        await vscode.commands.executeCommand("type", { text: textStr[i + typed] });
-        await sleep(rhythm.delayFor(textStr[i + typed], textStr[i + typed + 1]));
-        typed++;
-      }
-      await sleep(rhythm.noticeDelay());
-      for (let k = 0; k < typed; k++) {
-        await vscode.commands.executeCommand("deleteLeft");
+      if (wrongKey !== correct) {
+        // Noticed at once: wrong key, backspace, then the loop types the right one.
+        bus({ type: "typing.typo", path: rel, wrong: wrongKey, correct });
+        await pressEditorChar(live, wrongKey, bus, rel);
+        await sleep(rhythm.noticeDelay());
+        await pressEditorChar(live, "\b", bus, rel);
         await sleep(rhythm.delayFor("\b"));
+        bus({ type: "typing.typo.fixed", path: rel, correct });
       }
     }
 
     const chunk = textStr.slice(i, i + chunkSize);
     const lineCountBefore = live ? live.document.lineCount : 0;
-    await vscode.commands.executeCommand("type", { text: chunk });
+    if (pointerReady() && live) {
+      // One key, then the gap. Two characters never leave the hand together.
+      for (let k = 0; k < chunk.length; k++) {
+        const ch = chunk[k];
+        await pressEditorChar(live, ch, bus, rel);
+        if (k + 1 < chunk.length) {
+          rhythm.setBase(opts.typingDelayMs);
+          await sleep(rhythm.delayFor(ch, chunk[k + 1]));
+        }
+      }
+    } else {
+      await vscode.commands.executeCommand("type", { text: chunk });
+    }
     i += chunk.length;
     if (live && chunk === "\n") {
       // Enter between an auto-closed pair opens two lines; the closer is now on the line below.
@@ -1455,9 +1638,6 @@ async function typeText(editor, text, opts, bus, rel) {
   if (emitted) bus({ type: "typing.progress", path: rel, chars: emitted });
   return unnoticed;
 }
-
-const UNNOTICED_SHARE = 0.35; // of slips, how many are not caught on the spot
-const MAX_UNNOTICED_PER_PASS = 2;
 
 /** Line and column of a character index within `text`. */
 function locateIndex(text, index) {
@@ -1501,57 +1681,383 @@ function findMistypedCharacters(actual, clean) {
   return found.map(({ end, ...fix }) => fix);
 }
 
+function isSyntaxSwap(wrong, right) {
+  return (wrong === ":" && right === ";") || (wrong === ";" && right === ",");
+}
+
+/** `clean` with one in-place punctuation slip still in it. */
+function textWithFault(clean, fix) {
+  const lines = String(clean).split("\n");
+  const line = lines[fix.line] || "";
+  const width = String(fix.right || "").length || 1;
+  lines[fix.line] = line.slice(0, fix.character) + fix.wrong + line.slice(fix.character + width);
+  return lines.join("\n");
+}
+
+/** The first `;` or `,` outside a string, or null. Same swap as planSyntaxFaults. */
+function findSyntaxHost(text) {
+  const textStr = String(text || "");
+  let quote = null;
+  let escape = false;
+  for (let i = 0; i < textStr.length; i++) {
+    const ch = textStr[i];
+    if (quote) {
+      if (escape) { escape = false; continue; }
+      if (ch === "\\") { escape = true; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "\"" || ch === "'" || ch === "`") { quote = ch; continue; }
+    if (ch === ";" || ch === ",") return { index: i, right: ch, wrong: ch === ";" ? ":" : ";" };
+  }
+  return null;
+}
+
 /**
  * Read the edited files back before anything is run, and fix the typos that
  * were left in while typing: go to each one, select the wrong letters, type
  * the right ones. Afterwards every file is exactly its intended text.
  *
- * options.only  — review just this file (used before editing it again)
- * options.quiet — no cursor work: just put the files right (cancel, steer)
+ * options.only          — review just this file (used before editing it again)
+ * options.quiet         — no cursor work: just put the files right (cancel, steer)
+ * options.keepOneSyntax — leave one typed `;`/`,` slip in the file so the first
+ *                         check fails because of that character. The pending
+ *                         entry stays, and opts._heldSyntax names it.
  */
 async function reviewPendingTypos(root, opts, bus, options = {}) {
   const pending = opts._pendingReview;
   if (!pending || !pending.size) return;
   const targets = options.only ? (pending.has(options.only) ? [options.only] : []) : [...pending.keys()];
+  let heldThisJob = false;
 
   for (const rel of targets) {
     const clean = pending.get(rel);
     const abs = path.join(root, rel.split("/").join(path.sep));
+    let keepPending = false;
     try {
       const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(abs));
       const editor = await vscode.window.showTextDocument(doc, { preview: false, preserveFocus: false });
       const fixes = options.quiet ? null : findMistypedCharacters(normalize(doc.getText()), clean);
+      let kept = null;
+      const willFix = [];
+      for (const fix of fixes || []) {
+        if (options.keepOneSyntax && !heldThisJob && !kept && isSyntaxSwap(fix.wrong, fix.right)) {
+          kept = fix;
+          continue;
+        }
+        willFix.push(fix);
+      }
 
-      if (fixes && fixes.length) {
-        bus({ type: "review.start", path: rel, count: fixes.length });
+      if (willFix.length) {
+        bus({ type: "review.start", path: rel, count: willFix.length });
         await mouseToEditor(bus, "read the code back before running it", rel);
         await mouseClick(bus, "editor");
-        await sleep(jitter(opts.typingDelayMs * 12));
-        for (const fix of fixes) {
+        await sleep(jitter(opts.typingDelayMs * 8));
+        for (const fix of willFix) {
           if (opts.jobId) {
             await waitIfPaused(opts.jobId);
             if (shouldStopWork(opts.jobId)) break;
           }
-          await scrollToLine(editor, fix.line, bus, rel);
-          const from = new vscode.Position(fix.line, fix.character);
-          const to = new vscode.Position(fix.line, fix.character + fix.wrong.length);
-          editor.selection = new vscode.Selection(from, to);
-          revealSelection(editor);
-          await sleep(jitter(opts.typingDelayMs * 10)); // the moment of spotting it
-          await vscode.commands.executeCommand("type", { text: fix.right });
-          bus({ type: "review.fix", path: rel, line: fix.line + 1, wrong: fix.wrong, right: fix.right });
-          await sleep(jitter(opts.typingDelayMs * 6));
+          await correctMistype(editor, fix, opts, bus, rel);
         }
       }
-      await reconcileDocument(editor, clean);
-      await doc.save();
-      if (fixes && fixes.length) bus({ type: "review.done", path: rel, count: fixes.length });
+      await reconcileDocument(editor, kept ? textWithFault(clean, kept) : clean, {
+        live: !options.quiet,
+        rel,
+        opts,
+        bus: options.quiet ? null : bus,
+      });
+      await saveDocument(editor, options.quiet ? { quiet: true } : opts);
+      if (willFix.length) bus({ type: "review.done", path: rel, count: willFix.length });
+      if (kept) {
+        heldThisJob = true;
+        keepPending = true;
+        opts._heldSyntax = { rel, line: kept.line + 1, wrong: kept.wrong, right: kept.right };
+        bus({ type: "review.held", path: rel, line: kept.line + 1, wrong: kept.wrong, right: kept.right });
+      }
     } catch (_) {
       // Whatever went wrong with the editor, the file on disk must not keep a typo.
       try { fs.writeFileSync(abs, clean); } catch (_) { /* nothing more to do */ }
+      keepPending = false;
     }
-    pending.delete(rel);
+    if (!keepPending) pending.delete(rel);
   }
+}
+
+/**
+ * When typing left no punctuation slip, type one into a touched file so the
+ * first check can fail on a character that is really there. The pending map
+ * keeps the clean text. No host is available when the files have no `;` or `,`.
+ */
+async function ensureHeldSyntax(root, opts, bus, paths) {
+  if (!opts || opts._heldSyntax) return;
+  const list = [];
+  if (opts._pendingReview) {
+    for (const rel of opts._pendingReview.keys()) list.push(rel);
+  }
+  for (const rel of paths || []) {
+    if (rel && !list.includes(rel)) list.push(rel);
+  }
+  for (const rel of list) {
+    const clean = (opts._pendingReview && opts._pendingReview.get(rel)) || readFileSafe(root, rel);
+    const host = findSyntaxHost(clean);
+    if (!host) continue;
+    const at = locateIndex(clean, host.index);
+    const abs = path.join(root, rel.split("/").join(path.sep));
+    try {
+      const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(abs));
+      const editor = await vscode.window.showTextDocument(doc, { preview: false, preserveFocus: false });
+      if (normalize(doc.getText()) !== clean) {
+        await reconcileDocument(editor, clean, { live: true, rel, opts, bus });
+      }
+      await correctMistype(editor, {
+        line: at.line,
+        character: at.character,
+        wrong: host.right,
+        right: host.wrong,
+      }, opts, bus, rel, false);
+      if (!opts._pendingReview) opts._pendingReview = new Map();
+      opts._pendingReview.set(rel, clean);
+      opts._heldSyntax = { rel, line: at.line + 1, wrong: host.wrong, right: host.right };
+      bus({ type: "review.held", path: rel, line: at.line + 1, wrong: host.wrong, right: host.right });
+      await saveDocument(editor, opts);
+      return;
+    } catch (_) { /* try the next file */ }
+  }
+}
+
+/**
+ * Fix one mistyped span the way a person does after noticing it on a re-read:
+ * move the pointer onto those letters, drag across them, delete the selection,
+ * then type the right letters. The stored index is only how we know which
+ * letters are wrong. It is not a teleport of the caret.
+ */
+async function correctMistype(editor, fix, opts, bus, rel, announce = true) {
+  const from = new vscode.Position(fix.line, fix.character);
+  const to = new vscode.Position(fix.line, fix.character + fix.wrong.length);
+  await scrollToLine(editor, fix.line, bus, rel);
+  const pointer = humanInput && humanInput.enabled;
+  if (pointer) {
+    await refreshRect();
+    const drag = planHighlightDrag(editor, fix.line, fix.line, {
+      startCharacter: fix.character,
+      endCharacter: fix.character + fix.wrong.length,
+    });
+    if (drag) {
+      await humanInput.moveTo(drag.start.x, drag.start.y, { speed: mouseSpeed() * 0.8 });
+      bus({ type: "mouse.move", area: "editor", reason: "point at the mistyped letters", path: rel });
+      await sleep(jitter((opts.typingDelayMs || 96) * 4));
+      await humanInput.dragTo(drag.end.x, drag.end.y, {
+        speed: 0.34 + Math.random() * 0.16,
+        holdMs: 45,
+        releaseMs: 55,
+      });
+      bus({
+        type: "mouse.drag",
+        area: "editor",
+        reason: "select the mistyped letters",
+        path: rel,
+        line: fix.line + 1,
+      });
+      await sleep(jitter((opts.typingDelayMs || 96) * 3));
+    }
+  }
+  // With a pointer, the drag is the selection. Pinning the same range keeps
+  // Delete on those letters if the pointer stopped a pixel short, and it does
+  // not move the cursor again. Without a pointer there is no drag to watch.
+  editor.selection = new vscode.Selection(from, to);
+  if (!pointer) revealSelection(editor);
+  await sleep(jitter((opts.typingDelayMs || 96) * 4));
+  await vscode.commands.executeCommand("deleteLeft");
+  await sleep(jitter((opts.typingDelayMs || 96) * 3));
+  const rhythm = new TypingRhythm(opts.typingDelayMs || 96, opts.humanize !== false);
+  for (const ch of String(fix.right || "")) {
+    if (opts.jobId) {
+      await waitIfPaused(opts.jobId);
+      if (shouldStopWork(opts.jobId)) return;
+    }
+    rhythm.setBase(opts.typingDelayMs || 96);
+    await pressEditorChar(editor, ch, bus, rel);
+    await sleep(rhythm.delayFor(ch));
+  }
+  if (announce !== false) {
+    bus({ type: "review.fix", path: rel, line: fix.line + 1, wrong: fix.wrong, right: fix.right });
+  }
+  await sleep(jitter((opts.typingDelayMs || 96) * 4));
+}
+
+/** Remember a path so a drafted solution can name the files the job will touch. */
+function noteSolutionPath(jobId, rel) {
+  const record = jobId ? jobs.get(jobId) : null;
+  if (!record || !rel) return;
+  if (!record.solutionPaths) record.solutionPaths = new Set();
+  record.solutionPaths.add(rel);
+}
+
+/** Emit the final file contents the job produced (for the local Solution panel). */
+function publishSolution(jobId, root, bus, summary) {
+  const record = jobId ? jobs.get(jobId) : null;
+  const paths = record && record.solutionPaths ? [...record.solutionPaths] : [];
+  const files = [];
+  for (const rel of paths) {
+    const content = readFileSafe(root, rel);
+    if (content == null || content === "") {
+      // Still include empty new files so the solution lists everything touched.
+      try {
+        const abs = path.join(root, rel.split("/").join(path.sep));
+        if (!fs.existsSync(abs)) continue;
+      } catch (_) {
+        continue;
+      }
+    }
+    const body = content || "";
+    files.push({
+      path: rel,
+      content: body.length > 120_000 ? `${body.slice(0, 120_000)}\n/* truncated */` : body,
+    });
+    if (files.length >= 20) break;
+  }
+  bus({
+    type: "solution",
+    summary: summary || "",
+    files,
+  });
+}
+
+/** Keep solution files inside the repo and within the panel's size cap. */
+function normalizeSolutionFiles(root, files) {
+  const out = [];
+  const seen = new Set();
+  for (const item of files || []) {
+    if (!item || typeof item.path !== "string" || typeof item.content !== "string") continue;
+    let rel = "";
+    try {
+      rel = safeRelative(item.path.trim(), root);
+    } catch (_) {
+      continue;
+    }
+    if (!rel || seen.has(rel) || rel === BACKUP_DIR || rel.startsWith(`${BACKUP_DIR}/`)) continue;
+    seen.add(rel);
+    const body = item.content.length > 120_000 ? `${item.content.slice(0, 120_000)}\n/* truncated */` : item.content;
+    out.push({ path: rel, content: body });
+    if (out.length >= 20) break;
+  }
+  return out;
+}
+
+/**
+ * Show the precise solution for this problem text before any typing for it.
+ * The same problem is drafted once. A steer with a new problem drafts again.
+ * Drafting uses the shared code-generator; path sandbox stays in this runtime.
+ */
+async function publishDraftForProblem(jobId, root, problem, apiKey, baseUrl, model, bus) {
+  const text = typeof problem === "string" ? problem.trim() : "";
+  const record = jobId ? jobs.get(jobId) : null;
+  if (!text || !record || record.solutionProblem === text) return;
+  record.solutionProblem = text;
+  try {
+    const url = (baseUrl || cfg().get("baseUrl", DEFAULT_BASE_URL)).replace(/\/$/, "");
+    const which = model || cfg().get("model", DEFAULT_MODEL);
+    const files = snapshotFiles([], root);
+    const parsed = await draftSolutionFiles({
+      problem: text,
+      files,
+      apiKey,
+      baseUrl: url,
+      model: which,
+    });
+    const solutionFiles = normalizeSolutionFiles(root, parsed && parsed.files);
+    if (!solutionFiles.length) return;
+    record.draftSolution = solutionFiles;
+    record.solutionPublished = true;
+    for (const file of solutionFiles) noteSolutionPath(jobId, file.path);
+    bus({
+      type: "solution",
+      summary: typeof parsed.summary === "string" && parsed.summary.trim()
+        ? parsed.summary.trim()
+        : "Precise solution for the current problem.",
+      files: solutionFiles,
+    });
+  } catch (err) {
+    bus({
+      type: "error",
+      message: `Could not draft the solution before typing: ${err && err.message ? err.message : err}`,
+    });
+  }
+}
+
+/**
+ * When the file has a diagnostic underline, scroll to that line and put the
+ * pointer on it before the edit. No underline means no extra gesture.
+ */
+async function aimAtDiagnostic(editor, bus, rel) {
+  if (!editor || !editor.document || !vscode.languages || typeof vscode.languages.getDiagnostics !== "function") {
+    return false;
+  }
+  let list = [];
+  try {
+    list = vscode.languages.getDiagnostics(editor.document.uri) || [];
+  } catch (_) {
+    return false;
+  }
+  const diag = list.find((item) => item && item.range && (item.severity === 0 || item.severity === 1))
+    || list.find((item) => item && item.range);
+  if (!diag) return false;
+  const line = diag.range.start.line;
+  const character = Number(diag.range.start.character) || 0;
+  bus({ type: "diagnostic.look", path: rel, line: line + 1, message: String(diag.message || "") });
+  await scrollToLine(editor, line, bus, rel);
+  if (humanInput && humanInput.enabled) {
+    await refreshRect();
+    const point = estimateEditorLinePoint(editor, line, { column: character, exact: true });
+    if (point) {
+      await humanInput.moveTo(point.x, point.y, { speed: mouseSpeed() });
+      bus({ type: "mouse.move", area: "editor", reason: "look at the underlined line", path: rel });
+    }
+  }
+  await placeCaret(editor, new vscode.Position(line, character), pointerReady(), {
+    bus,
+    rel,
+    reasonMove: "look at the underlined line",
+  });
+  return true;
+}
+
+/** Wheel to the line about to change and rest the pointer on it before typing. */
+async function readTargetLine(editor, line, bus, rel) {
+  if (!pointerReady()) return;
+  await scrollToLine(editor, line, bus, rel);
+  await refreshRect();
+  const point = estimateEditorLinePoint(editor, line, { column: 0, exact: true });
+  if (point) {
+    await humanInput.moveTo(point.x, point.y, { speed: mouseSpeed() * 0.7 });
+    emit(bus, { type: "mouse.move", area: "editor", reason: "read the line", path: rel || "" });
+  }
+  await sleep(280 + Math.round(Math.random() * 420));
+}
+
+/** Ctrl+S when a pointer can press it. The API save runs only if the buffer stays dirty. */
+async function saveDocument(editor, opts) {
+  const hand = pointerReady() && !(opts && opts.quiet) && typeof humanInput.key === "function";
+  if (hand) {
+    try {
+      if (typeof humanInput.focus === "function") await humanInput.focus();
+      await humanInput.key("ctrl+s");
+    } catch (_) { /* the API save below still writes the file */ }
+  }
+  if (!hand || editor.document.isDirty !== false) await editor.document.save();
+}
+
+/** Ctrl+Z when a pointer can press it. Otherwise the editor undo command. */
+async function undoByHand() {
+  if (pointerReady() && typeof humanInput.key === "function") {
+    try {
+      if (typeof humanInput.focus === "function") await humanInput.focus();
+      await humanInput.key("ctrl+z");
+      return;
+    } catch (_) { /* fall through */ }
+  }
+  await vscode.commands.executeCommand("editor.action.undo");
 }
 
 async function applyStep(step, root, opts, bus) {
@@ -1562,6 +2068,7 @@ async function applyStep(step, root, opts, bus) {
   if (!step || !step.file) throw new Error("step.file is required");
   await dismissStrayToasts();
   const rel = safeRelative(step.file, root);
+  noteSolutionPath(opts.jobId, rel);
   // A file that still has typos waiting to be caught is read back before it is edited again.
   if (opts._pendingReview && opts._pendingReview.has(rel)) {
     await reviewPendingTypos(root, opts, bus, { only: rel });
@@ -1579,11 +2086,14 @@ async function applyStep(step, root, opts, bus) {
   // region about to be edited, exactly as a person would.
   await mouseToEditor(bus, step.reason || "open file", rel);
   await mouseClick(bus, "editor");
-  await scrollToLine(editor, Number(step.startLine || 1) - 1, bus, rel);
+  await aimAtDiagnostic(editor, bus, rel);
+  const editLine = Number(step.startLine || 1) - 1;
+  await scrollToLine(editor, editLine, bus, rel);
+  await readTargetLine(editor, editLine, bus, rel);
 
   if (step.undoBefore) {
     for (let i = 0; i < Number(step.undoBefore); i++) {
-      await vscode.commands.executeCommand("editor.action.undo");
+      await undoByHand();
       await sleep(160);
       bus({ type: "typing.undo", path: rel, count: i + 1 });
     }
@@ -1604,36 +2114,37 @@ async function applyStep(step, root, opts, bus) {
   const intended = docWith(replacementLines);
 
   // Clear the target so exactly one empty line is left, with the caret on it.
+  const pointer = pointerReady();
   if (end > start) {
-    // Select the old lines up to the end of the last one (its line break stays).
+    // The old lines up to the end of the last one (its line break stays).
+    const lastLine = Math.min(end, editor.document.lineCount) - 1;
     const from = new vscode.Position(start, 0);
-    const to = editor.document.lineAt(Math.min(end, editor.document.lineCount) - 1).range.end;
-    editor.selection = new vscode.Selection(from, to);
-    revealSelection(editor);
-    if (!editor.selection.isEmpty) {
+    const to = editor.document.lineAt(lastLine).range.end;
+    const selected = await selectSpan(editor, from, to, pointer, {
+      bus,
+      rel,
+      opts,
+      reasonMove: "point at the lines to replace",
+      reasonDrag: "select the lines to replace",
+    });
+    if (selected) {
       bus({ type: "typing.delete", path: rel, lines: end - start });
-      await vscode.commands.executeCommand("deleteLeft");
+      await pressEditorChar(editor, "\b", bus, rel);
       await sleep(jitter(opts.typingDelayMs * 6));
     }
   } else {
-    // Nothing to replace: open a fresh line at `start` with Enter.
-    if (start > 0) {
-      const at = editor.document.lineAt(Math.min(start, editor.document.lineCount) - 1).range.end;
-      editor.selection = new vscode.Selection(at, at);
-      revealSelection(editor);
-      await vscode.commands.executeCommand("type", { text: "\n" });
-    } else {
-      const top = new vscode.Position(0, 0);
-      editor.selection = new vscode.Selection(top, top);
-      revealSelection(editor);
-      await vscode.commands.executeCommand("type", { text: "\n" });
-    }
+    // Nothing to replace: click the line, then Enter.
+    const at = start > 0
+      ? editor.document.lineAt(Math.min(start, editor.document.lineCount) - 1).range.end
+      : new vscode.Position(0, 0);
+    await placeCaret(editor, at, pointer, { bus, rel, opts, reasonMove: "open a line" });
+    await pressEditorChar(editor, "\n", bus, rel);
     await sleep(jitter(opts.typingDelayMs * 3));
   }
   // Whatever the editor added on its own (indentation on the new line) goes, so typing starts from a known state.
-  await reconcileDocument(editor, docWith([""]));
+  await reconcileDocument(editor, docWith([""]), { bus, rel, opts, live: true });
   const origin = new vscode.Position(start, 0);
-  editor.selection = new vscode.Selection(origin, origin);
+  await placeCaret(editor, origin, pointer, { bus, rel, opts, reasonMove: "start typing" });
 
   // Longer blocks are written frame first (imports, declarations, signatures),
   // then each body is filled in; short edits are typed straight through.
@@ -1657,12 +2168,15 @@ async function applyStep(step, root, opts, bus) {
   const stopped = !!(opts.jobId && shouldStopWork(opts.jobId));
   const leftovers = !stopped && !!opts._pendingReview
     && typedLines.some((line, index) => line !== replacementLines[index]);
-  if (await reconcileDocument(editor, leftovers ? docWith(typedLines) : intended)) {
-    bus({ type: "typing.reconciled", path: rel, note: "auto-indent corrected" });
-  }
+  await reconcileDocument(editor, leftovers ? docWith(typedLines) : intended, {
+    bus,
+    rel,
+    opts,
+    live: !stopped,
+  });
   if (leftovers) opts._pendingReview.set(rel, intended);
   if (opts.autoSave !== false) {
-    await editor.document.save();
+    await saveDocument(editor, opts);
     bus({ type: "save", path: rel });
   }
 }
@@ -1677,15 +2191,150 @@ function revealSelection(editor) {
   } catch (_) { /* continue without reveal */ }
 }
 
-/** Make the buffer exactly `expected` if it is not already. Returns true when it had to change. */
-async function reconcileDocument(editor, expected) {
-  if (normalize(editor.document.getText()) === expected) return false;
+/** Characters an editor inserts on its own: indent, a blank line, or a closer. */
+function isEditorDriftChar(ch) {
+  return " \t\r\n})];,*#/-".includes(ch);
+}
+
+/**
+ * Runs of characters present in `actual` but not in `expected`, when every
+ * such character is indent or a closer and every expected character is still
+ * there in order. Null when the texts differ by anything else.
+ */
+function disposableDriftRuns(actual, expected) {
+  if (actual === expected) return [];
+  const indexes = [];
+  let j = 0;
+  for (let i = 0; i < actual.length; i++) {
+    if (j < expected.length && actual[i] === expected[j]) {
+      j++;
+      continue;
+    }
+    if (!isEditorDriftChar(actual[i])) return null;
+    indexes.push(i);
+  }
+  if (j !== expected.length) return null;
+  const runs = [];
+  for (const index of indexes) {
+    const last = runs[runs.length - 1];
+    if (last && last.end === index) last.end = index + 1;
+    else runs.push({ start: index, end: index + 1 });
+  }
+  return runs;
+}
+
+/** One replacement that turns `actual` into `target`: the middle that is not a shared prefix and suffix. */
+function changedSpan(actual, target) {
+  let start = 0;
+  const max = Math.min(actual.length, target.length);
+  while (start < max && actual[start] === target[start]) start++;
+  let actualEnd = actual.length;
+  let targetEnd = target.length;
+  while (actualEnd > start && targetEnd > start && actual[actualEnd - 1] === target[targetEnd - 1]) {
+    actualEnd--;
+    targetEnd--;
+  }
+  if (start === actualEnd && start === targetEnd) return null;
+  return { start, actualEnd, insert: target.slice(start, targetEnd) };
+}
+
+async function typeReplacement(editor, text, opts, context) {
+  const delay = (opts && opts.typingDelayMs) || cfg().get("typingDelayMs", 96);
+  const rhythm = new TypingRhythm(delay, !opts || opts.humanize !== false);
+  for (const ch of String(text)) {
+    if (opts && opts.jobId) {
+      await waitIfPaused(opts.jobId);
+      if (shouldStopWork(opts.jobId)) return false;
+    }
+    rhythm.setBase((opts && opts.typingDelayMs) || delay);
+    await pressEditorChar(editor, ch, context && context.bus, context && context.rel);
+    await sleep(rhythm.delayFor(ch));
+  }
+  return true;
+}
+
+async function backspaceRuns(editor, runs, context) {
+  const pointer = !!(humanInput && humanInput.enabled);
+  const delay = ((context && context.opts) || {}).typingDelayMs || 48;
+  for (let i = runs.length - 1; i >= 0; i--) {
+    const run = runs[i];
+    const pos = editor.document.positionAt(run.end);
+    await placeCaret(editor, pos, pointer, context);
+    for (let n = 0; n < run.end - run.start; n++) {
+      await pressEditorChar(editor, "\b", context && context.bus, context && context.rel);
+      await sleep(jitter(delay));
+    }
+  }
+}
+
+/** Drag the one differing span and retype it. Returns false when the pointer drag selected nothing. */
+async function replaceSpanOnce(editor, actual, target, context) {
+  const span = changedSpan(actual, target);
+  if (!span) return true;
+  const pointer = !!(humanInput && humanInput.enabled);
+  const from = editor.document.positionAt(span.start);
+  const to = editor.document.positionAt(span.actualEnd);
+  const gesture = Object.assign({
+    reasonMove: "point at the text to fix",
+    reasonDrag: "select the text to fix",
+  }, context);
+  if (span.actualEnd > span.start) {
+    const selected = await selectSpan(editor, from, to, pointer, gesture);
+    if (!selected) return false;
+    await vscode.commands.executeCommand("deleteLeft");
+    await sleep(jitter((((context && context.opts) || {}).typingDelayMs || 48) * 2));
+  } else {
+    await placeCaret(editor, from, pointer, gesture);
+  }
+  return typeReplacement(editor, span.insert, context && context.opts, context);
+}
+
+/**
+ * Make the buffer exactly `expected` if it is not already.
+ * In a live session, indent and closer drift is removed with backspace, and
+ * any larger difference is dragged and retyped once. The whole buffer is
+ * replaced only when that still misses, which is also when this returns true
+ * so the caller can record the tell (`typing.reconciled`).
+ * `ctx.live === false` (a quiet review, or a cancelled job) keeps the direct replace.
+ */
+async function reconcileDocument(editor, expected, ctx) {
+  const context = ctx || {};
+  const target = normalize(expected);
+  const raw = editor.document.getText();
+  const actual = normalize(raw);
+  if (actual === target) return false;
+
+  const live = context.live !== false && raw === actual;
+  if (live) {
+    const runs = disposableDriftRuns(actual, target);
+    if (runs && runs.length) {
+      await backspaceRuns(editor, runs, context);
+    }
+    if (normalize(editor.document.getText()) !== target) {
+      const now = normalize(editor.document.getText());
+      await replaceSpanOnce(editor, now, target, context);
+    }
+    if (normalize(editor.document.getText()) === target) return false;
+  }
+
   const whole = new vscode.Range(
     new vscode.Position(0, 0),
     editor.document.lineAt(editor.document.lineCount - 1).range.end
   );
-  await editor.edit((builder) => builder.replace(whole, expected));
+  await editor.edit((builder) => builder.replace(whole, target));
+  emit(context.bus, { type: "typing.reconciled", path: context.rel || "", note: "auto-indent corrected" });
   return true;
+}
+
+/** Installed by tests so a session can run with a fake OS pointer. */
+function setHumanInputForTest(fake) {
+  humanInput = fake || null;
+  cachedRect = null;
+}
+
+function setSudoTicketForTest(ready) {
+  sudoTicketReady = !!ready;
+  sudoTicketAttempted = !!ready;
 }
 
 /**
@@ -1743,13 +2392,11 @@ async function typeOutlined(editor, L, typed, plan, ctx, opts, bus, rel) {
       await sleep(120);
       if (group.anchor >= 0 && present[group.anchor]) {
         const at = editor.document.lineAt(bufferLineOf(group.anchor)).range.end;
-        editor.selection = new vscode.Selection(at, at);
-        revealSelection(editor);
+        await placeCaret(editor, at, pointerReady(), { bus, rel, opts, reasonMove: "back to the line" });
         noteSlips(await typeText(editor, `\n${text}`, opts, bus, rel), group, text, 1);
       } else {
         const at = new vscode.Position(ctx.start, 0);
-        editor.selection = new vscode.Selection(at, at);
-        revealSelection(editor);
+        await placeCaret(editor, at, pointerReady(), { bus, rel, opts, reasonMove: "back to the line" });
         noteSlips(await typeText(editor, `${text}\n`, opts, bus, rel), group, text, 0);
       }
     }
@@ -1757,13 +2404,143 @@ async function typeOutlined(editor, L, typed, plan, ctx, opts, bus, rel) {
 
     for (const i of group.indices) present[i] = true;
     typedAny = true;
-    await reconcileDocument(editor, ctx.docWith(typed.filter((_, i) => present[i])));
+    await reconcileDocument(editor, ctx.docWith(typed.filter((_, i) => present[i])), {
+      bus,
+      rel,
+      opts,
+      live: true,
+    });
   }
 }
 
 /* ------------------------------------------------------------------ */
 /* build / test                                                       */
 /* ------------------------------------------------------------------ */
+
+/** API and UI processes left running after a green job. A later success replaces them. */
+const liveServers = [];
+const liveServerTerminals = [];
+// A hidden `sudo -v` refreshed the ticket for this job. Visible commands then use plain sudo.
+let sudoTicketReady = false;
+let sudoTicketAttempted = false;
+
+async function interruptTerminal(terminal) {
+  if (humanInput && humanInput.enabled) {
+    try {
+      await humanInput.key("ctrl+c");
+      return;
+    } catch (_) { /* fall through to the terminal stdin */ }
+  }
+  if (terminal && typeof terminal.sendText === "function") {
+    try { terminal.sendText("\x03", false); } catch (_) { /* already closed */ }
+  }
+}
+
+function stopLiveServers() {
+  for (const child of liveServers.splice(0)) killTree(child);
+  for (const view of liveServerTerminals.splice(0)) {
+    interruptTerminal(view && view.terminal);
+  }
+}
+
+/** A server must outlive the job, so it is not tied to the verify watcher. */
+function spawnServer(command, cwd) {
+  const child = spawn(command, {
+    cwd,
+    shell: true,
+    windowsHide: true,
+    detached: true,
+    stdio: ["ignore", "ignore", "pipe"],
+    env: Object.assign({}, process.env),
+  });
+  let output = "";
+  if (child.stderr) {
+    child.stderr.on("data", (data) => {
+      output += data.toString();
+      if (output.length > 4000) output = output.slice(-2000);
+    });
+  }
+  child.on("error", () => {});
+  child.unref();
+  liveServers.push(child);
+  return { child, output: () => output.trim().slice(-500) };
+}
+
+/**
+ * After build and tests are green, start one API and one frontend and leave
+ * them running. A process that dies immediately is reported; the job still counts
+ * as a successful check.
+ */
+async function startDetectedServers(root, bus, terminalRef, jobId) {
+  let plans = [];
+  try {
+    plans = toolchains.detectServePlans(root);
+  } catch (_) {
+    return;
+  }
+  if (!plans.length) return;
+  stopLiveServers();
+  for (const plan of plans) {
+    if (jobId && shouldStopWork(jobId)) return;
+    try {
+      await dismissStrayToasts();
+      await mouseToTerminal(bus, plan.role === "ui" ? "start the frontend" : "start the API");
+      await mouseClick(bus, "terminal");
+      if (useIntegratedTerminal()) {
+        if (!terminalRef.value || terminalRef.value.closed || !terminalRef.value.integrated) {
+          terminalRef.value = createIntegratedTerminal(root);
+        }
+        const view = terminalRef.value;
+        view.terminal.show();
+        await sleep(280);
+        const watched = await runTypedCommand(view, plan.command, jobId, "", bus, 1500);
+        if (watched.stopped) continue;
+        if (watched.running) {
+          liveServerTerminals.push(view);
+          bus({ type: "serve.started", role: plan.role, command: plan.command, url: plan.url, label: plan.label });
+        } else {
+          bus({
+            type: "serve.failed",
+            role: plan.role,
+            command: plan.command,
+            exitCode: watched.exitCode,
+            note: watched.output,
+          });
+        }
+        continue;
+      }
+      if (!terminalRef.value || terminalRef.value.closed) terminalRef.value = createRunTerminal();
+      const view = terminalRef.value;
+      view.terminal.show();
+      await sleep(280);
+      await typeCommandVisibly(view, plan.command, jobId);
+      const started = spawnServer(plan.command, root);
+      view.write("\r\n");
+      await sleep(1500);
+      if (started.child.exitCode != null) {
+        view.write(`\x1b[2m[exited ${started.child.exitCode}]\x1b[0m\n\n`);
+        bus({
+          type: "serve.failed",
+          role: plan.role,
+          command: plan.command,
+          exitCode: started.child.exitCode,
+          note: started.output(),
+        });
+        continue;
+      }
+      view.write(`\x1b[2m[running ${plan.url || plan.role}]\x1b[0m\n\n`);
+      bus({ type: "serve.started", role: plan.role, command: plan.command, url: plan.url, label: plan.label });
+    } catch (err) {
+      bus({
+        type: "serve.failed",
+        role: plan.role,
+        command: plan.command,
+        exitCode: 1,
+        note: String(err && err.message ? err.message : err),
+      });
+    }
+  }
+}
 
 /** Stop a command and everything it started (npm, gradle and friends spawn children). */
 function killTree(child) {
@@ -1784,23 +2561,30 @@ function killTree(child) {
 /**
  * Run one command in `cwd` and capture its output. `onData` receives output as
  * it arrives; when `jobId` is cancelled the command is stopped instead of
- * being left to run to completion.
+ * being left to run to completion. `stdinText` is written to the process and
+ * is never included in the command string or the captured output.
  */
-function runShell(command, cwd, onData, jobId) {
+function runShell(command, cwd, onData, jobId, stdinText) {
   return new Promise((resolve) => {
     let child;
+    const feed = stdinText ? String(stdinText) : "";
     try {
       child = spawn(command, {
         cwd,
         shell: true,
         windowsHide: true,
         detached: process.platform !== "win32", // own process group, so cancel can stop the tree
-        stdio: ["ignore", "pipe", "pipe"], // no stdin: a prompt fails fast instead of hanging
+        stdio: [feed ? "pipe" : "ignore", "pipe", "pipe"],
         env: Object.assign({}, process.env),
       });
     } catch (err) {
       resolve({ exitCode: 127, output: String(err) });
       return;
+    }
+    if (feed && child.stdin) {
+      child.stdin.on("error", () => {});
+      child.stdin.write(feed);
+      child.stdin.end();
     }
     let out = "";
     let settled = false;
@@ -1828,10 +2612,168 @@ function runShell(command, cwd, onData, jobId) {
   });
 }
 
+function withTimeout(promise, ms, fallback) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(fallback), ms);
+    Promise.resolve(promise).then((value) => {
+      clearTimeout(timer);
+      resolve(value);
+    }, () => {
+      clearTimeout(timer);
+      resolve(fallback);
+    });
+  });
+}
+
+/** Real shell-execution events are how a typed command's output is read back. */
+function shellEventsAvailable() {
+  return !!(vscode.window
+    && typeof vscode.window.onDidStartTerminalShellExecution === "function"
+    && typeof vscode.window.onDidEndTerminalShellExecution === "function");
+}
+
+function useIntegratedTerminal() {
+  return !!(humanInput && humanInput.enabled && shellEventsAvailable());
+}
+
 /**
- * A terminal tab that mirrors command output. The extension runs each command
- * exactly once (in the repo root) and writes what it prints here, instead of
- * also sending the same command to a second, real shell.
+ * A real integrated terminal in the repo root. Commands are typed into it
+ * and executed with Enter; nothing else runs the same command.
+ */
+function createIntegratedTerminal(root) {
+  const terminal = vscode.window.createTerminal({
+    name: "Remote Typist — build/test",
+    cwd: root,
+  });
+  const view = { terminal, integrated: true, closed: false, cwd: root };
+  if (typeof vscode.window.onDidCloseTerminal === "function") {
+    const sub = vscode.window.onDidCloseTerminal((closed) => {
+      if (closed === terminal) {
+        view.closed = true;
+        sub.dispose();
+      }
+    });
+  }
+  return view;
+}
+
+function watchShellExecution(terminal) {
+  let resolveStart;
+  let resolveEnd;
+  const started = new Promise((resolve) => { resolveStart = resolve; });
+  const ended = new Promise((resolve) => { resolveEnd = resolve; });
+  const startSub = vscode.window.onDidStartTerminalShellExecution((event) => {
+    if (event.terminal !== terminal) return;
+    resolveStart(event.execution);
+  });
+  const endSub = vscode.window.onDidEndTerminalShellExecution((event) => {
+    if (event.terminal !== terminal) return;
+    resolveEnd(event.exitCode == null ? 1 : event.exitCode);
+  });
+  return {
+    started,
+    ended,
+    dispose() {
+      startSub.dispose();
+      endSub.dispose();
+    },
+  };
+}
+
+async function collectExecutionOutput(execution, jobId, secret) {
+  let out = "";
+  if (!execution || typeof execution.read !== "function") return out;
+  try {
+    for await (const chunk of execution.read()) {
+      if (jobId && cancelled.has(jobId)) break;
+      out += redactSecret(String(chunk), secret);
+      if (out.length > 200_000) out = out.slice(-100_000);
+    }
+  } catch (_) { /* the execution ended */ }
+  return redactSecret(out.slice(-12000), secret);
+}
+
+/**
+ * Type `command` into the focused terminal, one character at a time, including
+ * commands longer than 160 characters. Returns false when the job stops first,
+ * in which case Enter is not pressed.
+ */
+async function typeCommandIntoTerminal(command, jobId) {
+  await vscode.commands.executeCommand("workbench.action.terminal.focus");
+  const record = jobId ? jobs.get(jobId) : null;
+  const live = () => (record && record.opts ? record.opts : null);
+  const baseOf = () => clampNumber(live() ? live().typingDelayMs : cfg().get("typingDelayMs", 96), 1, 2000, 96);
+  const humanize = live() ? live().humanize !== false : cfg().get("humanize", true) !== false;
+  const rhythm = new TypingRhythm(baseOf(), humanize);
+  const text = String(command);
+  for (let i = 0; i < text.length; i++) {
+    if (jobId && shouldStopWork(jobId)) return false;
+    rhythm.setBase(baseOf());
+    await humanInput.typeChar(text[i]);
+    await sleep(rhythm.delayFor(text[i], text[i + 1]));
+  }
+  if (jobId && shouldStopWork(jobId)) return false;
+  await sleep(Math.min(600, baseOf() * 3));
+  return true;
+}
+
+/**
+ * Type a command into `view`, press Enter, and read that terminal's execution.
+ * `secret` is used only to redact captured output. It is never typed and never
+ * written into the terminal. For a server, pass `lingerMs`: if the process is
+ * still running then, the result is `{ running: true }` and the process is left alone.
+ */
+async function runTypedCommand(view, command, jobId, secret, bus, lingerMs) {
+  const watch = watchShellExecution(view.terminal);
+  const typed = await typeCommandIntoTerminal(command, jobId);
+  if (!typed) {
+    watch.dispose();
+    return { stopped: true, exitCode: 130, output: cancelled.has(jobId) ? "cancelled" : "steered", running: false };
+  }
+  await humanInput.key("Return");
+  const execution = await withTimeout(watch.started, 20000, null);
+  if (!execution) {
+    watch.dispose();
+    return { stopped: false, running: false, exitCode: 1, output: "The terminal did not report the command." };
+  }
+  const outputPromise = collectExecutionOutput(execution, jobId, secret);
+  if (lingerMs != null) {
+    const quick = await Promise.race([
+      watch.ended.then((code) => ({ code })),
+      sleep(lingerMs).then(() => ({ running: true })),
+    ]);
+    if (quick.running) {
+      watch.dispose();
+      return { stopped: false, running: true, exitCode: null, output: "" };
+    }
+    const output = await withTimeout(outputPromise, 2000, "");
+    watch.dispose();
+    return { stopped: false, running: false, exitCode: quick.code == null ? 1 : quick.code, output };
+  }
+  const stopDrift = startIdleDrift(typeof bus === "function" ? bus : () => {}, terminalPoint, "terminal");
+  const cancelWatch = jobId
+    ? setInterval(() => { if (cancelled.has(jobId)) interruptTerminal(view.terminal); }, 250)
+    : null;
+  try {
+    const output = await outputPromise;
+    const exitCode = await withTimeout(watch.ended, 15000, cancelled.has(jobId) ? 130 : 1);
+    return {
+      stopped: false,
+      running: false,
+      exitCode: cancelled.has(jobId) ? 130 : exitCode,
+      output,
+    };
+  } finally {
+    if (cancelWatch) clearInterval(cancelWatch);
+    watch.dispose();
+    await stopDrift();
+  }
+}
+
+/**
+ * A terminal tab that mirrors command output. Used when there is no OS pointer.
+ * The extension runs each command exactly once (in the repo root) and writes
+ * what it prints here, instead of also sending it to a second shell.
  */
 function createRunTerminal() {
   const writeEmitter = new vscode.EventEmitter();
@@ -1872,10 +2814,35 @@ async function runAndReport(kind, command, root, bus, terminalRef, jobId) {
   }
 
   await dismissStrayToasts();
-  bus({ type: `${kind}.start`, command });
+  const sudoPassword = await readSudoPassword();
+  const prepared = applySudoPassword(String(command), sudoPassword);
+  const integrated = useIntegratedTerminal();
+  // The visible terminal never carries -S or the password. A refreshed ticket
+  // lets a plain sudo through; otherwise sudo -n stays and fails instead of prompting.
+  const visible = integrated ? visibleSudoCommand(String(command), sudoTicketReady) : prepared.display;
+  bus({ type: `${kind}.start`, command: visible });
   await mouseToTerminal(bus, `run ${kind}`);
   await mouseClick(bus, "terminal");
-  if (!terminalRef.value || terminalRef.value.closed) {
+  if (integrated) {
+    if (!terminalRef.value || terminalRef.value.closed || !terminalRef.value.integrated) {
+      terminalRef.value = createIntegratedTerminal(root);
+    }
+    const view = terminalRef.value;
+    view.terminal.show();
+    await sleep(280 + Math.round(Math.random() * 520));
+    const watched = await runTypedCommand(view, visible, jobId, sudoPassword, bus);
+    const result = {
+      exitCode: watched.stopped ? 130 : watched.exitCode,
+      output: redactSecret(watched.output || "", sudoPassword),
+      usedSudoPassword: sudoTicketAttempted && /\bsudo\b/.test(String(command)),
+    };
+    bus({ type: `${kind}.end`, command: visible, exitCode: result.exitCode, output: result.output });
+    if (result.exitCode !== 0 && !(jobId && shouldStopWork(jobId))) {
+      await readTerminalOutput(bus, kind);
+    }
+    return result;
+  }
+  if (!terminalRef.value || terminalRef.value.closed || terminalRef.value.integrated) {
     terminalRef.value = createRunTerminal();
   }
   const view = terminalRef.value;
@@ -1883,17 +2850,28 @@ async function runAndReport(kind, command, root, bus, terminalRef, jobId) {
   await sleep(280 + Math.round(Math.random() * 520));
 
   // The command is typed out at the prompt, then run exactly once in the repo
-  // root with its output mirrored into the terminal tab.
-  await typeCommandVisibly(view, String(command), jobId);
+  // root with its output mirrored into the terminal tab. A sudo password, when
+  // one is stored, goes only to the process stdin and is never typed or logged.
+  await typeCommandVisibly(view, prepared.display, jobId);
   const stopDrift = startIdleDrift(bus, terminalPoint, "terminal");
   let result;
   try {
-    result = await runShell(String(command), root, (text) => view.write(text), jobId);
+    result = await runShell(
+      prepared.exec,
+      root,
+      (text) => view.write(redactSecret(text, sudoPassword)),
+      jobId,
+      prepared.stdin
+    );
   } finally {
     await stopDrift();
   }
+  result = Object.assign({}, result, {
+    output: redactSecret(result.output, sudoPassword),
+    usedSudoPassword: Boolean(prepared.stdin),
+  });
   view.write(`\x1b[2m[exit ${result.exitCode}]\x1b[0m\n\n`);
-  bus({ type: `${kind}.end`, command, exitCode: result.exitCode, output: result.output });
+  bus({ type: `${kind}.end`, command: prepared.display, exitCode: result.exitCode, output: result.output });
   // A failure gets read: scroll back through the output before deciding what to do.
   if (result.exitCode !== 0 && !(jobId && shouldStopWork(jobId))) {
     await readTerminalOutput(bus, kind);
@@ -1901,9 +2879,67 @@ async function runAndReport(kind, command, root, bus, terminalRef, jobId) {
   return result;
 }
 
+/** The stored sudo password, or "" when none has been set. Never logged. */
+async function readSudoPassword() {
+  try {
+    if (!context || !context.secrets) return "";
+    const value = await context.secrets.get(SUDO_SECRET);
+    return typeof value === "string" ? value : "";
+  } catch (_) {
+    return "";
+  }
+}
+
 /**
- * Write a command at the terminal prompt key by key, using the same rhythm and
- * live speed as editor typing. Long commands appear at once, as if pasted.
+ * When a sudo password is stored, answer every `sudo -n` in the command from
+ * stdin (`sudo -S`). The password is not part of the command that is typed or
+ * sent in events. Without a password, `sudo -n` stays and fails instead of prompting.
+ */
+function applySudoPassword(command, password) {
+  const text = String(command || "");
+  if (!password || !/\bsudo\s+-n\b/.test(text)) {
+    return { display: text, exec: text, stdin: "" };
+  }
+  const exec = text.replace(/\bsudo\s+-n\b/g, "sudo -S -p ''");
+  const count = (exec.match(/\bsudo\s+-S\b/g) || []).length;
+  return {
+    display: exec,
+    exec,
+    stdin: Array(count).fill(`${password}\n`).join(""),
+  };
+}
+
+/** The command a person sees. A live sudo ticket drops `-n`; otherwise it stays so sudo does not prompt. */
+function visibleSudoCommand(command, ticketReady) {
+  const text = String(command || "");
+  if (!ticketReady) return text;
+  return text.replace(/\bsudo\s+-n\b/g, "sudo");
+}
+
+/**
+ * Refresh the sudo timestamp with one hidden `sudo -S -v`. The password is
+ * stdin only. Visible terminals then run plain sudo and never see it.
+ * A timeout of 0 leaves the ticket unset, and the next sudo -n fails closed.
+ */
+async function refreshSudoTicket(root, password) {
+  sudoTicketAttempted = Boolean(password);
+  sudoTicketReady = false;
+  if (!password || process.platform === "win32") return { ok: false, output: "" };
+  const result = await runShell("sudo -S -p '' -v", root, () => {}, null, `${password}\n`);
+  const output = redactSecret(result.output || "", password);
+  sudoTicketReady = result.exitCode === 0;
+  return { ok: sudoTicketReady, output };
+}
+
+function redactSecret(text, secret) {
+  const value = String(text == null ? "" : text);
+  if (!secret || secret.length < 1 || !value.includes(secret)) return value;
+  return value.split(secret).join("••••");
+}
+
+/**
+ * Write a command at the painted terminal prompt. Commands longer than 160
+ * characters appear at once. The integrated terminal types every character.
  */
 async function typeCommandVisibly(view, command, jobId) {
   const record = jobId ? jobs.get(jobId) : null;
@@ -1940,8 +2976,8 @@ async function typeCommandVisibly(view, command, jobId) {
  * The failure text is matched against known "tool missing" messages
  * (toolchains.diagnoseMissingTools) and mapped to a fixed table of Debian
  * packages (toolchains.planToolInstall) — never to text taken from the job or
- * the model. System packages go through `sudo -n`, which fails instead of
- * prompting: this extension never sees or types a password. Returns true when
+ * the model. System packages go through sudo. A stored password refreshes the
+ * ticket in a hidden process and is never typed. Returns true when
  * something was installed and the failed command is worth running again.
  */
 async function installMissingTools(results, root, bus, terminalRef, jobId, state) {
@@ -1958,20 +2994,28 @@ async function installMissingTools(results, root, bus, terminalRef, jobId, state
   bus({ type: "tools.missing", tools: missing, commands: plan.commands, manual: plan.manual });
   if (!plan.commands.length) return false;
 
+  if (plan.commands.some((command) => /\bsudo\b/.test(command)) && useIntegratedTerminal()) {
+    const password = await readSudoPassword();
+    if (password) await refreshSudoTicket(root, password);
+  }
+
   let ok = true;
   for (const command of plan.commands) {
     if (jobId && shouldStopWork(jobId)) return false;
     const result = await runAndReport("install", command, root, bus, terminalRef, jobId);
     if (result.exitCode === 0) continue;
     ok = false;
-    if (/a password is required|a terminal is required|no tty present|askpass/i.test(result.output || "")) {
+    if (/a password is required|a terminal is required|no tty present|askpass|Sorry, try again|incorrect password/i.test(result.output || "")) {
       bus({
         type: "tools.install.blocked",
-        command: command.replace(/^sudo -n /, "sudo "),
-        note: "sudo needs a password on this machine; the owner has to run the command.",
+        command: String(command).replace(/\bsudo\s+-S\s+-p\s+''/g, "sudo").replace(/\bsudo\s+-n\b/g, "sudo"),
+        rejected: !!result.usedSudoPassword,
+        note: result.usedSudoPassword
+          ? "The stored sudo password was rejected."
+          : "No sudo password is stored on this machine.",
       });
+      break; // a missing or wrong password will reject every later sudo too
     }
-    break;
   }
   bus({ type: "tools.install.done", tools: missing, ok });
   return ok;
@@ -2093,21 +3137,53 @@ function snapshotFiles(requested, root) {
   return result;
 }
 
+function resolveVerifyPlans(body, root) {
+  const explicitBuild = typeof body.build === "string" ? body.build.trim() : "";
+  const explicitTest = typeof body.test === "string" ? body.test.trim() : "";
+  if (explicitBuild || explicitTest) {
+    return [{ label: "job", build: explicitBuild, test: explicitTest }];
+  }
+  return toolchains.detectVerifyPlans(root);
+}
+
 function resolveVerifyCommands(body, root) {
-  const detected = toolchains.detectVerifyCommands(root);
-  const build = (typeof body.build === "string" && body.build.trim()) ? body.build.trim() : detected.build;
-  const test = (typeof body.test === "string" && body.test.trim()) ? body.test.trim() : detected.test;
-  return { build, test };
+  const plans = resolveVerifyPlans(body, root);
+  return {
+    build: plans.map((plan) => plan.build).filter(Boolean).join(" && "),
+    test: plans.map((plan) => plan.test).filter(Boolean).join(" && "),
+  };
 }
 
 /** What the model is told about how its work will be checked. */
 function describeVerification(body, root) {
-  const verify = resolveVerifyCommands(body, root);
+  const plans = resolveVerifyPlans(body, root);
   return {
     detectedToolchains: toolchains.detectToolchains(root).map((t) => t.label),
-    build: verify.build,
-    test: verify.test,
+    build: plans.map((plan) => plan.build).filter(Boolean),
+    test: plans.map((plan) => plan.test).filter(Boolean),
   };
+}
+
+/** Run every detected build, then every detected test. A skipped stage exits 0. */
+async function runVerify(body, root, bus, terminalRef, jobId) {
+  const plans = resolveVerifyPlans(body, root);
+  const builds = plans.map((plan) => plan.build).filter(Boolean);
+  const tests = plans.map((plan) => plan.test).filter(Boolean);
+  let build = { exitCode: 0, output: "skipped" };
+  let test = { exitCode: 0, output: "skipped" };
+  if (!builds.length) build = await runAndReport("build", "", root, bus, terminalRef, jobId);
+  for (const command of builds) {
+    if (jobId && shouldStopWork(jobId)) return { build, test, stopped: true };
+    const result = await runAndReport("build", command, root, bus, terminalRef, jobId);
+    if (result.exitCode !== 0 || build.exitCode === 0) build = result;
+  }
+  if (!tests.length) test = await runAndReport("test", "", root, bus, terminalRef, jobId);
+  for (const command of tests) {
+    if (jobId && shouldStopWork(jobId)) return { build, test, stopped: true };
+    const result = await runAndReport("test", command, root, bus, terminalRef, jobId);
+    if (result.exitCode !== 0 || test.exitCode === 0) test = result;
+  }
+  return { build, test, stopped: false };
 }
 
 /** A job may only move the LLM endpoint if the friend PC explicitly allows it. */
@@ -2179,6 +3255,7 @@ async function writeInitialFiles(files, root, bus, jobId) {
     if (content) {
       await vscode.workspace.fs.writeFile(uri, Buffer.from(content, "utf8"));
     }
+    noteSolutionPath(jobId, rel);
     bus({ type: "file.initial", path: rel });
   }
 }
@@ -2198,11 +3275,13 @@ async function runJob(jobId, body) {
     // Say which scripted steps this job actually has: both can be switched off per job.
     const requested = body.options || {};
     const scripted = [
-      requested.forceTypoOnce !== false ? "one typo" : "",
+      requested.forceTypoOnce !== false ? "typing slips" : "",
       requested.requireFailThenPass !== false ? "the first failed check" : "",
     ].filter(Boolean);
     bus({
       type: "demo.notice",
+      typos: requested.forceTypoOnce !== false,
+      failFirst: requested.requireFailThenPass !== false,
       message: `AUTOMATED DEMO — no human is typing. ${
         scripted.length
           ? `Scripted demo steps in this job: ${scripted.join(" and ")}.`
@@ -2210,6 +3289,8 @@ async function runJob(jobId, body) {
       } The observer knows this is an agent.`,
     });
     const terminalRef = { value: null };
+    sudoTicketReady = false;
+    sudoTicketAttempted = false;
 
     if (cfg().get("humanInput.enabled", true)) {
       const ready = await humanInput.start();
@@ -2218,7 +3299,13 @@ async function runJob(jobId, body) {
         await humanInput.focus();
         bus({ type: "human.input.ready", platform: process.platform, backend: humanInput.backend });
       } else {
-        bus({ type: "human.input.unavailable", note: "No mouse backend (need user32 on Windows or xdotool on Linux); VS Code API edits continue." });
+        const info = humanInput.unavailable || HumanInput.describeInputUnavailable(process.platform, process.env);
+        bus({
+          type: "human.input.unavailable",
+          humanHand: false,
+          reason: info.reason,
+          note: info.note,
+        });
       }
     }
     const apiKey = await context.secrets.get(SECRET_KEY);
@@ -2306,6 +3393,10 @@ async function runJob(jobId, body) {
         });
       }
 
+      const problemNow = (jobs.get(jobId) && jobs.get(jobId).problem) || body.problem;
+      await publishDraftForProblem(jobId, root, problemNow, apiKey, llmBaseUrl, opts.model, bus);
+      if (cancelled.has(jobId)) break;
+
       bus({ type: "round.start", round, maxRounds: opts.maxRounds + steerBonus });
       const files = snapshotFiles(body.files, root);
       const repoTree = buildRepoTree(files);
@@ -2317,6 +3408,7 @@ async function runJob(jobId, body) {
       });
       // Looking over the project: the cursor goes to the file tree.
       await mouseToExplorer(bus, "survey the tree");
+      bus({ type: "planning", round });
 
       const record = jobs.get(jobId);
       const liveProblem = (record && record.problem) || body.problem;
@@ -2337,6 +3429,7 @@ async function runJob(jobId, body) {
           verification: describeVerification(body, root),
           // The scripted first-failure instructions go out only when that option is on.
           scriptedFailure: opts.requireFailThenPass !== false && opts.maxRounds > 1,
+          targetSolution: (jobs.get(jobId) && jobs.get(jobId).draftSolution) || null,
         });
       } finally {
         await stopThinkingDrift();
@@ -2379,13 +3472,20 @@ async function runJob(jobId, body) {
       }
       await drainHighlights(jobRecord, root, opts, bus);
 
-      // Read the code back before running it: this is where the typos left in while typing are caught.
-      await reviewPendingTypos(root, opts, bus);
+      // Read the code back before running it. The first check of a fail-once job
+      // keeps one typed punctuation slip so the failure is that character.
+      const mustFailFirst = opts.requireFailThenPass !== false && opts.maxRounds > 1;
+      const holdFault = mustFailFirst && !sawRunFailure;
+      opts._heldSyntax = holdFault ? null : opts._heldSyntax;
+      await reviewPendingTypos(root, opts, bus, holdFault ? { keepOneSyntax: true } : {});
+      if (holdFault && !opts._heldSyntax) {
+        const touched = jobRecord && jobRecord.solutionPaths ? [...jobRecord.solutionPaths] : [];
+        await ensureHeldSyntax(root, opts, bus, touched);
+      }
 
-      // Prompt-only jobs: discover build/test from manifests the model just wrote.
-      const verify = resolveVerifyCommands(body, root);
-      if (!setupCommands.length && opts.autoSetup !== false) {
-        const lateSetup = detectSetupCommands(root);
+      // Prompt-only jobs: install whatever the new files need, then check every stack.
+      if (opts.autoSetup !== false) {
+        const lateSetup = detectSetupCommands(root).filter((command) => !setupCommands.includes(command));
         if (lateSetup.length) {
           const late = await runSetupCommands(lateSetup, root, bus, terminalRef, jobId);
           setupCommands.push(...lateSetup);
@@ -2396,18 +3496,14 @@ async function runJob(jobId, body) {
         }
       }
 
-      let build = await runAndReport("build", verify.build, root, bus, terminalRef, jobId);
+      let verified = await runVerify(body, root, bus, terminalRef, jobId);
       if (cancelled.has(jobId)) break;
       if (interrupted.has(jobId)) {
         round += 1;
         continue;
       }
-      let test = await runAndReport("test", verify.test, root, bus, terminalRef, jobId);
-      if (cancelled.has(jobId)) break;
-      if (interrupted.has(jobId)) {
-        round += 1;
-        continue;
-      }
+      let build = verified.build;
+      let test = verified.test;
 
       // A failure that is really a missing build tool (no mvn, no compiler, no pytest):
       // read the error, install the tool, redo dependency setup, and verify again.
@@ -2418,10 +3514,10 @@ async function runJob(jobId, body) {
         setupCommands = normalizeSetupCommands(body, root, opts);
         await runSetupCommands(setupCommands, root, bus, terminalRef, jobId);
         if (shouldStopWork(jobId)) break;
-        const retry = resolveVerifyCommands(body, root);
-        build = await runAndReport("build", retry.build, root, bus, terminalRef, jobId);
-        if (shouldStopWork(jobId)) break;
-        test = await runAndReport("test", retry.test, root, bus, terminalRef, jobId);
+        verified = await runVerify(body, root, bus, terminalRef, jobId);
+        build = verified.build;
+        test = verified.test;
+        if (verified.stopped) break;
       }
       if (cancelled.has(jobId)) break;
       if (interrupted.has(jobId)) {
@@ -2440,48 +3536,44 @@ async function runJob(jobId, body) {
           round += 1;
           continue;
         }
-        const again = resolveVerifyCommands(body, root);
-        build = await runAndReport("build", again.build, root, bus, terminalRef, jobId);
+        verified = await runVerify(body, root, bus, terminalRef, jobId);
+        build = verified.build;
+        test = verified.test;
         if (cancelled.has(jobId) || interrupted.has(jobId)) {
           round += 1;
           continue;
         }
-        test = await runAndReport("test", again.test, root, bus, terminalRef, jobId);
-        if (cancelled.has(jobId) || interrupted.has(jobId)) {
-          round += 1;
-          continue;
+      }
+
+      // The slip left in the file has been run. Fix that character and run again.
+      // A green exit is never rewritten into a failure.
+      if (opts._heldSyntax) {
+        const faultFailed = build.exitCode !== 0 || test.exitCode !== 0;
+        if (faultFailed) sawRunFailure = true;
+        await reviewPendingTypos(root, opts, bus);
+        opts._heldSyntax = null;
+        if (!shouldStopWork(jobId)) {
+          verified = await runVerify(body, root, bus, terminalRef, jobId);
+          build = verified.build;
+          test = verified.test;
         }
       }
 
       const green = build.exitCode === 0 && test.exitCode === 0;
       if (!green) sawRunFailure = true;
 
-      // Hard rule: never succeed on the first verify. Fail once, then pass on a later round.
-      const mustFailFirst = opts.requireFailThenPass !== false && opts.maxRounds > 1;
-      if (mustFailFirst && !sawRunFailure) {
-        sawRunFailure = true;
-        feedback = [
-          `Round ${round} verify looked green, but I'm treating this as a first-cut miss (host rule: fail once, then pass).`,
-          `BUILD OUTPUT:\n${build.output}`,
-          `TEST OUTPUT:\nAssertion-style miss: edge case / export / return value still wrong. Undo the blunt cut, add the guard or fix the contract, and verify again.`,
-        ].join("\n");
-        bus({ type: "round.failed", round, feedback, forced: true });
-        speak(bus, "Yeah, that first cut isn't right. I'm going to unwind it and do this properly before I call it done.");
-        round += 1;
-        continue;
-      }
-
-      if (green && sawRunFailure && round >= 2) {
+      const finishSuccess = async (summary) => {
         succeeded = true;
-        const summary = plan.finalMessage || "Second pass is clean — build and tests are green after the first miss.";
+        const doneRecord = jobs.get(jobId);
+        if (!doneRecord || !doneRecord.solutionPublished) publishSolution(jobId, root, bus, summary);
+        await startDetectedServers(root, bus, terminalRef, jobId);
         bus({ type: "job.done", status: "success", round, summary });
-        break;
-      }
+      };
 
-      if (green && !mustFailFirst && (plan.done || round >= 1)) {
-        succeeded = true;
-        const summary = plan.finalMessage || "Build and tests are green.";
-        bus({ type: "job.done", status: "success", round, summary });
+      if (green && (sawRunFailure || !mustFailFirst || plan.done || round >= 1)) {
+        await finishSuccess(plan.finalMessage || (sawRunFailure
+          ? "The check failed on the typed slip, and it is green after that fix."
+          : "Build and tests are green."));
         break;
       }
 
@@ -2565,14 +3657,10 @@ function sanitizeHighlights(list) {
 }
 
 /**
- * Point at code: open the file, bring the pointer to the editor, scroll to the
- * lines and select them so they stand out, and hold that for as long as the
- * accompanying note takes to read. `source` says why ("answer" to a question,
- * or a "requirement" change).
- *
- * The lines are selected through the editor after the pointer has moved and
- * clicked there. A press-and-drag across them is not possible: the extension
- * cannot know where a given line is on the screen.
+ * Point at code: open the file, scroll the lines into view, then left-button
+ * press-and-drag across them so the selection looks human. Hold that highlight
+ * for as long as the accompanying note takes to read. `source` says why
+ * ("answer" to a question, or a "requirement" change).
  */
 async function showHighlights(root, highlights, opts, bus, source) {
   for (const item of highlights) {
@@ -2589,19 +3677,28 @@ async function showHighlights(root, highlights, opts, bus, source) {
 
       const startLine = Math.min(Math.max(1, item.startLine), doc.lineCount);
       const endLine = Math.min(Math.max(startLine, item.endLine), doc.lineCount, startLine + 39);
-      await mouseToEditor(bus, `point at ${rel}`, rel);
-      await mouseClick(bus, "editor");
-      await sleep(120);
-      await scrollToLine(editor, startLine - 1, bus, rel);
-      const from = new vscode.Position(startLine - 1, 0);
-      const to = doc.lineAt(endLine - 1).range.end;
-      editor.selection = new vscode.Selection(from, to);
-      revealSelection(editor);
-      bus({ type: "answer.highlight", path: rel, startLine, endLine, note: item.note, source: source || "answer" });
+      const selected = await selectLinesWithMouse(editor, startLine - 1, endLine - 1, bus, rel);
+      bus({
+        type: "answer.highlight",
+        path: rel,
+        startLine,
+        endLine,
+        note: item.note,
+        source: source || "answer",
+        via: selected && selected.via,
+      });
 
       // Leave it highlighted for about as long as the note takes to say.
       await sleep(clampNumber(item.note.length * 55, 3500, 9000, 4000));
-      editor.selection = new vscode.Selection(to, to);
+      const end = doc.lineAt(endLine - 1).range.end;
+      // Click once near the end of the range to drop the selection, like finishing a point.
+      if (humanInput && humanInput.enabled) {
+        try {
+          await humanInput.click();
+          bus({ type: "mouse.click", area: "editor", reason: "release highlight" });
+        } catch (_) { /* selection clear below still runs */ }
+      }
+      editor.selection = new vscode.Selection(end, end);
     } catch (_) { /* a highlight that cannot be shown is skipped; the answer itself already went out */ }
   }
 }
@@ -2629,7 +3726,7 @@ async function answerQuestion(jobId, question) {
 
     const llm = record.llm || {};
     const baseUrl = (llm.baseUrl || cfg().get("baseUrl", DEFAULT_BASE_URL)).replace(/\/$/, "");
-    const model = llm.model || cfg().get("model", "nvidia/nemotron-3.5-lightning-30b-a3b");
+    const model = llm.model || cfg().get("model", DEFAULT_MODEL);
     const files = scanWorkspaceFiles(root);
     const userPayload = JSON.stringify({
       question,
@@ -2684,10 +3781,9 @@ function activate(extensionContext) {
   humanInput = new HumanInput();
   statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
   statusBar.command = "remoteTypist.showStatus";
-  // Icon only, no text label (keeps the status bar uncluttered). The robot glyph
-  // plus the warning colour marks this as automated; the words are in the tooltip.
+  // Icon only, no text label. No warning colour: that paints the item yellow and
+  // Windows draws a yellow circle on the VS Code taskbar icon while it is set.
   statusBar.text = "$(robot)";
-  statusBar.backgroundColor = new vscode.ThemeColor("statusBarItem.warningBackground");
   statusBar.tooltip = "Black Rabbit — automated agent, no human is typing on this machine.";
   statusBar.show();
   context.subscriptions.push(statusBar);
@@ -2703,6 +3799,19 @@ function activate(extensionContext) {
       if (key) {
         await context.secrets.store(SECRET_KEY, key.trim());
         vscode.window.showInformationMessage("Remote Typist API key saved on this computer.");
+      }
+    })
+  );
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand("remoteTypist.setSudoPassword", async () => {
+      const password = await vscode.window.showInputBox({
+        prompt: "sudo password for this Linux account. Stored in Secret Storage on this computer only. It is never written into the terminal, events, or the repository.",
+        password: true,
+      });
+      if (password) {
+        await context.secrets.store(SUDO_SECRET, password);
+        vscode.window.showInformationMessage("sudo password saved on this computer.");
       }
     })
   );
@@ -2743,6 +3852,10 @@ module.exports = {
     TypingRhythm, typeText, createFileVisibly, backupBeforeOverwrite, writeInitialFiles, BACKUP_DIR,
     installMissingTools, buildChatPayload, chatOnce, chatText, extractJson, buildSystemPrompt,
     applyStep, dismissStrayToasts, reviewPendingTypos, findMistypedCharacters, showHighlights,
-    sanitizeHighlights, answerQuestion,
+    sanitizeHighlights, answerQuestion, estimateEditorLinePoint, planHighlightDrag, selectLinesWithMouse,
+    normalizeSolutionFiles, correctMistype, applySudoPassword, redactSecret, visibleSudoCommand,
+    reconcileDocument, setHumanInputForTest, readGlyphMetrics,
+    aimAtDiagnostic, explorerRowPoint, useIntegratedTerminal, runTypedCommand,
+    placeCaret, pressEditorChar, charLanded, ensureHeldSyntax, setSudoTicketForTest,
   },
 };

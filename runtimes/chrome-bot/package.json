@@ -1,0 +1,11 @@
+{
+  "name": "@remote-typist/chrome-bot",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Friend runtime stub: Chrome extension bot (not implemented yet). Shares @remote-typist/code-generator with vscode-bot.",
+  "main": "index.js",
+  "dependencies": {
+    "@remote-typist/code-generator": "0.1.0",
+    "@remote-typist/core": "0.1.0"
+  }
+}

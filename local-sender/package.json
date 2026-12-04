@@ -4,8 +4,12 @@
   "private": true,
   "description": "Local sender, control UI, and protocol test harness for Remote Typist",
   "scripts": {
-    "test": "node --test test/sender.test.js",
+    "test": "node --test test/sender.test.js test/ui-server.test.js",
     "mock": "node mock-server.js",
-    "ui": "node ui-server.js"
+    "ui": "node ui-server.js",
+    "desktop": "npm run start --workspace=@remote-typist/desktop"
+  },
+  "dependencies": {
+    "@remote-typist/core": "0.1.0"
   }
 }

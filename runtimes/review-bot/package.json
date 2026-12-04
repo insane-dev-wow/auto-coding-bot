@@ -1,0 +1,7 @@
+{
+  "name": "@remote-typist/review-bot",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Friend runtime stub: coding review bot (not implemented yet)",
+  "main": "index.js"
+}

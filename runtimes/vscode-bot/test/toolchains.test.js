@@ -8,6 +8,8 @@ const {
   detectToolchains,
   detectSetupCommands,
   detectVerifyCommands,
+  detectVerifyPlans,
+  detectServePlans,
   isSourceFile,
   diagnoseMissingTools,
   planToolInstall,
@@ -68,9 +70,12 @@ test("TypeScript falls back to a type check and follows the lockfile's package m
 
 test("Python uses pytest when tests exist and the right interpreter per platform", () => {
   const root = repo({ "requirements.txt": "pytest\n", "tests/test_a.py": "def test_a(): pass\n" });
-  assert.equal(detectVerifyCommands(root, linux).test, "python3 -m pytest -q");
+  assert.equal(detectVerifyCommands(root, linux).test, ".venv/bin/python -m pytest -q");
   assert.equal(detectVerifyCommands(root, windows).test, "python -m pytest -q");
-  assert.deepEqual(detectSetupCommands(root, linux), ["python3 -m pip install -r requirements.txt"]);
+  assert.deepEqual(detectSetupCommands(root, linux), [
+    "python3 -m venv .venv",
+    ".venv/bin/python -m pip install -r requirements.txt",
+  ]);
 });
 
 test("Python with poetry runs through poetry", () => {
@@ -272,11 +277,36 @@ test("install plan on Debian: one apt-get call through non-prompting sudo", () =
   for (const command of plan.commands) assert.match(command, /^sudo -n /);
 });
 
-test("install plan: tools Debian does not package are reported for a person, not guessed", () => {
+test("install plan: tools outside the Debian archive are installed from their own releases", () => {
   const plan = planToolInstall(["dotnet", "zig", "totally-unknown-tool"], { platform: "linux", hasApt: true });
-  assert.deepEqual(plan.commands, []);
-  assert.deepEqual(plan.manual.map((m) => m.tool), ["dotnet", "zig", "totally-unknown-tool"]);
-  assert.match(plan.manual[0].hint, /Microsoft/);
+  const script = plan.commands.join("\n");
+  assert.match(script, /dotnet-install\.sh/);
+  assert.match(script, /ziglang\.org\/download\/index\.json/);
+  assert.match(plan.commands[0], /^sudo -n apt-get update/);
+  assert.match(plan.commands[1], /apt-get install -y .*curl/);
+  assert.deepEqual(plan.manual.map((item) => item.tool), ["totally-unknown-tool"]);
+  for (const command of plan.commands) {
+    assert.doesNotMatch(command, /(^|&& |; |\|\| )sudo (?!-n)/);
+  }
+  const expected = [
+    ["deno", "deno.land/install.sh"],
+    ["bun", "bun.sh/install"],
+    ["uv", "astral.sh/uv/install.sh"],
+    ["flutter", "github.com/flutter/flutter.git"],
+    ["dart", "dartlang.org"],
+    ["swift", "swiftly"],
+    ["julia", "install.julialang.org"],
+    ["crystal", "crystal-lang.org/install.sh"],
+    ["sbt", "scala-sbt.org"],
+  ];
+  for (const [tool, needle] of expected) {
+    const one = planToolInstall([tool], { platform: "linux", hasApt: true });
+    assert.match(one.commands.join("\n"), new RegExp(needle.replace(/[.]/g, "\\.")), tool);
+    assert.deepEqual(one.manual, [], tool);
+  }
+  const windows = planToolInstall(["dotnet"], { platform: "win32" });
+  assert.deepEqual(windows.commands, []);
+  assert.equal(windows.manual[0].tool, "dotnet");
 });
 
 test("install plan: without apt nothing is run automatically", () => {
@@ -313,6 +343,65 @@ test("install plan: pnpm and yarn come from npm", () => {
     "sudo -n apt-get update -qq",
     "sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y npm",
     "sudo -n npm install -g pnpm",
+  ]);
+});
+
+test("a React folder and a FastAPI folder are both installed and both checked", () => {
+  const root = repo({
+    "frontend/package.json": JSON.stringify({
+      scripts: { dev: "vite", build: "vite build", test: "vitest run" },
+    }),
+    "backend/requirements.txt": "fastapi\npytest\nhttpx\n",
+    "backend/tests/test_api.py": "def test_ok(): pass\n",
+  });
+  const plans = detectVerifyPlans(root, linux);
+  assert.deepEqual(plans.map((plan) => plan.build).filter(Boolean), ["npm --prefix frontend run build"]);
+  assert.deepEqual(plans.map((plan) => plan.test).filter(Boolean), [
+    "npm --prefix frontend test",
+    ".venv/bin/python -m pytest -q",
+  ]);
+  assert.deepEqual(detectSetupCommands(root, linux), [
+    "npm --prefix frontend install",
+    "python3 -m venv .venv",
+    ".venv/bin/python -m pip install -r backend/requirements.txt",
+  ]);
+});
+
+test("a dev server script is not used as the check that ends the job", () => {
+  const root = repo({
+    "package.json": JSON.stringify({ scripts: { dev: "vite", start: "uvicorn main:app" } }),
+  });
+  assert.equal(detectVerifyCommands(root, linux).build, "");
+  assert.equal(detectVerifyCommands(root, linux).test, "");
+  const servers = detectServePlans(root, linux);
+  assert.deepEqual(servers.map((plan) => plan.role), ["api", "ui"]);
+  assert.equal(servers[0].command, "npm run start");
+  assert.equal(servers[1].command, "npm run dev -- --host 0.0.0.0");
+});
+
+test("a green job starts the FastAPI server and the React dev server", () => {
+  const root = repo({
+    ".venv/bin/python": "",
+    "frontend/package.json": JSON.stringify({
+      scripts: { dev: "vite", build: "vite build", test: "vitest run" },
+    }),
+    "backend/requirements.txt": "fastapi\nuvicorn\n",
+    "backend/app/main.py": "from fastapi import FastAPI\napp = FastAPI()\n",
+    "backend/tests/test_api.py": "from fastapi import FastAPI\napp = FastAPI()\n",
+  });
+  assert.deepEqual(detectServePlans(root, linux), [
+    {
+      role: "api",
+      command: ".venv/bin/python -m uvicorn backend.app.main:app --host 0.0.0.0 --port 8000",
+      url: "http://127.0.0.1:8000",
+      label: "FastAPI",
+    },
+    {
+      role: "ui",
+      command: "npm --prefix frontend run dev -- --host 0.0.0.0",
+      url: "http://127.0.0.1:5173",
+      label: "frontend",
+    },
   ]);
 });
 

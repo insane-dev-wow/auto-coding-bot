@@ -1,0 +1,7 @@
+{
+  "name": "@remote-typist/architecture-bot",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Friend runtime stub: distributed architecture integration bot (not implemented yet)",
+  "main": "index.js"
+}

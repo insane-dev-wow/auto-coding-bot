@@ -92,11 +92,24 @@ class FakeEditor {
   constructor(document, behaviour) {
     this.document = document;
     this.behaviour = behaviour; // { autoIndent, autoClose }
-    this.selection = new Selection(new Position(0, 0), new Position(0, 0));
+    this._selection = new Selection(new Position(0, 0), new Position(0, 0));
+    this.selectionWrites = 0;
     this.visibleRanges = [];
+    this.options = {};
     this.pendingAuto = []; // closers the editor inserted itself and will let you type over
     this.wholeBufferEdits = 0;
+    this.apiEdits = 0;
     this.keystrokes = [];
+  }
+  get selection() {
+    return this._selection;
+  }
+  set selection(value) {
+    this.selectionWrites += 1;
+    if (this._afterDragWrites != null && !this._deleteSeen && this.selectionWrites > this._afterDragWrites) {
+      this._snappedAfterDrag = true;
+    }
+    this._selection = value;
   }
   revealRange() {}
   setCursor(offset) {
@@ -109,6 +122,7 @@ class FakeEditor {
     this.setCursor(cursor === undefined ? from + insert.length : cursor);
   }
   async edit(callback) {
+    this.apiEdits += 1;
     const ops = [];
     callback({
       replace: (range, text) => ops.push({ range, text }),
@@ -172,6 +186,28 @@ class FakeEditor {
     if (from !== to) return this.splice(from, to, "");
     if (from > 0) this.splice(from - 1, from, "");
   }
+  deleteRight() {
+    const doc = this.document;
+    const from = doc.offsetAt(this.selection.start);
+    const to = doc.offsetAt(this.selection.end);
+    if (from !== to) return this.splice(from, to, "");
+    if (from >= doc.text.length) return;
+    const removed = doc.text[from];
+    this.splice(from, from + 1, "");
+    // Keeping an auto-inserted closer (pulled up onto this line) uses it up,
+    // the same as typing over it would.
+    if (removed === "\n") {
+      const trimmed = this.document.lineAt(this.selection.active.line).text.trim();
+      if (trimmed.length === 1 && this.pendingAuto.includes(trimmed)) {
+        this.pendingAuto.splice(this.pendingAuto.lastIndexOf(trimmed), 1);
+      }
+    }
+  }
+  moveCaret(delta) {
+    const at = this.document.offsetAt(this.selection.active);
+    const next = Math.max(0, Math.min(this.document.text.length, at + delta));
+    this.setCursor(next);
+  }
 }
 
 let activeEditor = null;
@@ -182,7 +218,7 @@ const vscodeStub = {
   Position,
   Range,
   Selection,
-  TextEditorRevealType: { InCenterIfOutsideViewport: 2 },
+  TextEditorRevealType: { Default: 0, InCenter: 1, InCenterIfOutsideViewport: 2, AtTop: 3 },
   Uri: { file: (fsPath) => ({ fsPath }) },
   workspace: {
     getConfiguration: () => ({ get: (_key, fallback) => fallback }),
@@ -206,7 +242,12 @@ const vscodeStub = {
     executeCommand: async (command, args) => {
       commandsSeen.push(command);
       if (command === "type") activeEditor.type(args.text);
-      else if (command === "deleteLeft") activeEditor.deleteLeft();
+      else if (command === "deleteLeft") {
+        activeEditor._deleteSeen = true;
+        activeEditor.deleteLeft();
+      } else if (command === "deleteRight") activeEditor.deleteRight();
+      else if (command === "cursorRight") activeEditor.moveCaret(1);
+      else if (command === "cursorLeft") activeEditor.moveCaret(-1);
     },
   },
 };
@@ -218,9 +259,12 @@ Module._load = function load(request, ...rest) {
 };
 const {
   applyStep, typeText, dismissStrayToasts, reviewPendingTypos, findMistypedCharacters,
-  showHighlights, sanitizeHighlights,
+  showHighlights, sanitizeHighlights, estimateEditorLinePoint, planHighlightDrag,
+  normalizeSolutionFiles, reconcileDocument, setHumanInputForTest, readGlyphMetrics,
+  aimAtDiagnostic, explorerRowPoint, placeCaret, ensureHeldSyntax,
 } = require("../extension.js")._test;
 test.after(() => {
+  setHumanInputForTest(null);
   Module._load = originalLoad;
 });
 
@@ -367,6 +411,7 @@ test("auto-indent and auto-closed braces are absorbed instead of piling up", asy
   // The editor indents with 4 spaces and closes braces itself; the typing code adjusts as it goes,
   // so the buffer never has to be replaced wholesale and no final correction is reported.
   assert.equal(editor.wholeBufferEdits, 0, "no whole-buffer correction was needed");
+  assert.equal(editor.apiEdits, 0, "indent and closers are fixed with keystrokes");
   assert.ok(!events.some((event) => event.type === "typing.reconciled"));
 });
 
@@ -459,7 +504,7 @@ test("some slips are left in while typing and fixed when the code is read back",
   const { onDisk, events, opts } = await runStep(
     root,
     { file: "src/slugify.js", startLine: 1, endLine: 1, text: JS_MODULE },
-    { _pendingReview: pending },
+    { _pendingReview: pending, forceTypoOnce: true },
     { autoIndent: true, autoClose: true },
     eager
   );
@@ -468,10 +513,11 @@ test("some slips are left in while typing and fixed when the code is read back",
   assert.notEqual(onDisk, JS_MODULE, "typos were left in");
   assert.equal(onDisk.length, JS_MODULE.length, "only letters swapped in place — nothing added or lost");
   const leftIn = findMistypedCharacters(onDisk, JS_MODULE);
-  assert.ok(leftIn.length >= 1 && leftIn.length <= 6, `left in: ${leftIn.length}`);
+  assert.ok(leftIn.length >= 1 && leftIn.length <= 4, `left in: ${leftIn.length}`);
   for (const typo of leftIn) {
-    assert.match(typo.wrong, /^[a-z]+$/i);
-    assert.match(typo.right, /^[a-z]+$/i);
+    const letter = /^[a-z]+$/i.test(typo.wrong) && /^[a-z]+$/i.test(typo.right);
+    const syntax = (typo.wrong === ":" && typo.right === ";") || (typo.wrong === ";" && typo.right === ",");
+    assert.ok(letter || syntax, `${typo.wrong} → ${typo.right}`);
   }
   assert.equal(pending.get("src/slugify.js"), JS_MODULE);
   assert.ok(!events.some((event) => event.type.startsWith("review.")), "nothing is fixed during typing");
@@ -506,7 +552,7 @@ test("without a job nothing is ever left in, and a quiet review just puts the fi
 
   // Cancelled or steered: no cursor work, the file is simply made correct.
   const pending = new Map();
-  const left = await runStep(root, { file: "c.js", startLine: 1, endLine: 1, text: JS_MODULE }, { _pendingReview: pending }, undefined, eager);
+  const left = await runStep(root, { file: "c.js", startLine: 1, endLine: 1, text: JS_MODULE }, { _pendingReview: pending, forceTypoOnce: true }, undefined, eager);
   assert.notEqual(left.onDisk, JS_MODULE);
   const quietEvents = [];
   await reviewPendingTypos(root, left.opts, (event) => quietEvents.push(event), { quiet: true });
@@ -522,7 +568,7 @@ test("a file with typos waiting is read back before it is edited again", async (
     const next = lcg(5);
     return () => next() * 0.2;
   })();
-  await runStep(root, { file: "m.js", startLine: 1, endLine: 1, text: JS_MODULE }, { _pendingReview: pending }, undefined, eager);
+  await runStep(root, { file: "m.js", startLine: 1, endLine: 1, text: JS_MODULE }, { _pendingReview: pending, forceTypoOnce: true }, undefined, eager);
   assert.equal(pending.size, 1);
 
   // A second edit to the same file: the leftover typos are fixed first, then the new line goes in.
@@ -583,6 +629,65 @@ test("highlight entries are validated before use", () => {
   ]);
 });
 
+test("line screen points sit inside the window and move down with the line", () => {
+  const rect = { left: 0, top: 0, right: 1280, bottom: 800 };
+  const editor = {
+    visibleRanges: [{ start: { line: 0 }, end: { line: 39 } }],
+  };
+  const rng = () => 0.5;
+  const a = estimateEditorLinePoint(editor, 2, { rect, rng, along: 0.1 });
+  const b = estimateEditorLinePoint(editor, 20, { rect, rng, along: 0.1 });
+  assert.ok(a && b);
+  assert.ok(a.x > rect.left && a.x < rect.right);
+  assert.ok(a.y > rect.top && a.y < rect.bottom);
+  assert.ok(b.y > a.y, `line 20 should be below line 2: ${a.y} -> ${b.y}`);
+});
+
+test("highlight drag plans distinct ends; single-line goes mostly sideways", () => {
+  const rect = { left: 100, top: 50, right: 1400, bottom: 900 };
+  const editor = {
+    visibleRanges: [{ start: { line: 10 }, end: { line: 40 } }],
+  };
+  let i = 0;
+  const rng = () => {
+    const values = [0.2, 0.4, 0.6, 0.8, 0.3, 0.5, 0.7, 0.1];
+    return values[i++ % values.length];
+  };
+  const multi = planHighlightDrag(editor, 12, 18, { rect, rng });
+  assert.ok(multi);
+  assert.ok(multi.end.y > multi.start.y);
+  assert.ok(Math.hypot(multi.end.x - multi.start.x, multi.end.y - multi.start.y) > 8);
+
+  const single = planHighlightDrag(editor, 15, 15, { rect, rng });
+  assert.ok(single);
+  assert.ok(Math.abs(single.end.x - single.start.x) > Math.abs(single.end.y - single.start.y));
+});
+
+test("a precise drag starts on the first wrong letter and ends on the last", () => {
+  const rect = { left: 0, top: 0, right: 1600, bottom: 1000 };
+  const editor = {
+    visibleRanges: [{ start: { line: 0 }, end: { line: 40 } }],
+  };
+  const drag = planHighlightDrag(editor, 4, 4, { rect, startCharacter: 2, endCharacter: 6 });
+  const again = planHighlightDrag(editor, 4, 4, { rect, startCharacter: 2, endCharacter: 6 });
+  assert.deepEqual(drag, again);
+  assert.equal(drag.start.y, drag.end.y);
+  const span = drag.end.x - drag.start.x;
+  assert.ok(span >= 30 && span <= 40, `span ${span}`);
+});
+
+test("solution files stay inside the repo and drop junk entries", () => {
+  const root = workspace({ "src/a.js": "var a = 1;\n" });
+  const files = normalizeSolutionFiles(root, [
+    { path: "src/a.js", content: "var a = 2;\n" },
+    { path: "../outside.js", content: "nope" },
+    { path: ".remote-typist-backups/job/a.js", content: "backup" },
+    { path: "src/a.js", content: "second" },
+    { content: "missing path" },
+  ]);
+  assert.deepEqual(files, [{ path: "src/a.js", content: "var a = 2;\n" }]);
+});
+
 test("typeText on its own does not duplicate what the editor inserted", async () => {
   editorBehaviour = { autoIndent: true, autoClose: true };
   const doc = new FakeDocument("unused", "");
@@ -590,6 +695,7 @@ test("typeText on its own does not duplicate what the editor inserted", async ()
   const text = "function f(list) {\n  for (const item of list) {\n    use(item[0]);\n  }\n}";
   await typeText(activeEditor, text, { typingDelayMs: 1, chunkChars: 1, humanize: true, forceTypoOnce: false, _typoDone: true }, () => {}, "f.js");
   assert.equal(doc.getText(), text);
+  assert.equal(activeEditor.apiEdits, 0);
 });
 
 test("pop-up notifications are hidden between actions, never right after the extension's own notice", async () => {
@@ -602,4 +708,444 @@ test("pop-up notifications are hidden between actions, never right after the ext
   const root = workspace();
   await runStep(root, { file: "n.txt", startLine: 1, text: "x" });
   assert.equal(commandsSeen.filter((c) => c === "notifications.hideToasts").length, 1);
+});
+
+test("glyph aim uses the editor font and keeps 8.4 and 28 as the fallback", () => {
+  const rect = { left: 0, top: 0, right: 1600, bottom: 1000 };
+  const bare = { visibleRanges: [{ start: { line: 0 }, end: { line: 40 } }] };
+  assert.deepEqual(readGlyphMetrics(bare), { charWidth: 8.4, lineHeight: null, gutter: 28 });
+  const bareAt = (column) => estimateEditorLinePoint(bare, 0, { rect, column, exact: true });
+  assert.equal(bareAt(0).x, Math.round(rect.left + 360 + 28));
+  const bareSpan = bareAt(6).x - bareAt(2).x;
+  assert.ok(bareSpan >= 30 && bareSpan <= 40, `fallback span ${bareSpan}`);
+
+  const sized = {
+    visibleRanges: [{ start: { line: 0 }, end: { line: 40 } }],
+    options: { fontSize: 20 },
+    document: { lineCount: 100 },
+  };
+  const metrics = readGlyphMetrics(sized);
+  assert.equal(metrics.charWidth, 12);
+  assert.equal(metrics.lineHeight, 27);
+  assert.equal(metrics.gutter, Math.round(4 * 12));
+  const at = (line, column) => estimateEditorLinePoint(sized, line, { rect, column, exact: true });
+  assert.equal(at(0, 4).x - at(0, 0).x, 48);
+  assert.equal(at(0, 0).x, Math.round(rect.left + 360 + metrics.gutter));
+  // Line height comes from the font, not from dividing the visible rows.
+  assert.equal(at(1, 0).y - at(0, 0).y, 27);
+
+  const explicit = {
+    visibleRanges: [{ start: { line: 0 }, end: { line: 40 } }],
+    options: { fontSize: 20, lineHeight: 30 },
+    document: { lineCount: 100 },
+  };
+  const row = (line) => estimateEditorLinePoint(explicit, line, { rect, column: 0, exact: true });
+  assert.equal(readGlyphMetrics(explicit).lineHeight, 30);
+  assert.equal(row(1).y - row(0).y, 30);
+
+  const shortFile = { options: { fontSize: 20 }, document: { lineCount: 9 } };
+  const longFile = { options: { fontSize: 20 }, document: { lineCount: 1000 } };
+  assert.ok(readGlyphMetrics(longFile).gutter > readGlyphMetrics(shortFile).gutter);
+});
+
+test("with a pointer, replacing lines is a drag and the selection is not snapped afterwards", async () => {
+  const rect = { left: 0, top: 0, right: 1600, bottom: 1000 };
+  const original = "line one\nline two\nline three\nline four\nline five";
+  const drags = [];
+  let cursor = null;
+  setHumanInputForTest({
+    enabled: true,
+    async windowRect() { return rect; },
+    async moveTo(x, y) { cursor = { x, y }; },
+    async dragTo(x, y) {
+      drags.push({ from: cursor, to: { x, y } });
+      // The OS drag is what selects. The extension must not assign the range itself.
+      activeEditor._afterDragWrites = null;
+      activeEditor._deleteSeen = false;
+      activeEditor._snappedAfterDrag = false;
+      const last = 2;
+      activeEditor.selection = new Selection(new Position(1, 0), new Position(last, activeEditor.document.lineAt(last).text.length));
+      activeEditor._afterDragWrites = activeEditor.selectionWrites;
+    },
+    async click() {},
+    async scroll() {},
+    async focus() {},
+  });
+  try {
+    const root = workspace({ "notes.txt": original });
+    const { onDisk, events, editor } = await runStep(root, {
+      file: "notes.txt",
+      startLine: 2,
+      endLine: 3,
+      text: "SECOND\nTHIRD\nEXTRA",
+    });
+    assert.equal(onDisk, "line one\nSECOND\nTHIRD\nEXTRA\nline four\nline five");
+    assert.equal(drags.length, 1);
+    const aim = { visibleRanges: [] };
+    const start = estimateEditorLinePoint(aim, 1, { rect, column: 0, exact: true });
+    const end = estimateEditorLinePoint(aim, 2, { rect, column: "line three".length, exact: true });
+    assert.deepEqual(drags[0].from, start);
+    assert.deepEqual(drags[0].to, end);
+    const drag = events.filter((event) => event.type === "mouse.drag");
+    assert.equal(drag.length, 1);
+    assert.equal(drag[0].reason, "select the lines to replace");
+    assert.deepEqual([drag[0].startLine, drag[0].endLine], [2, 3]);
+    assert.equal(editor._snappedAfterDrag, false);
+    assert.equal(editor.wholeBufferEdits, 0);
+    assert.ok(!events.some((event) => event.type === "typing.reconciled"));
+  } finally {
+    setHumanInputForTest(null);
+  }
+});
+
+test("without a pointer, replacing lines still selects through the editor API", async () => {
+  setHumanInputForTest(null);
+  const original = "line one\nline two\nline three\nline four\nline five";
+  const root = workspace({ "notes.txt": original });
+  const { events, onDisk } = await runStep(root, {
+    file: "notes.txt",
+    startLine: 2,
+    endLine: 3,
+    text: "SECOND\nTHIRD\nEXTRA",
+  });
+  assert.equal(onDisk, "line one\nSECOND\nTHIRD\nEXTRA\nline four\nline five");
+  assert.ok(!events.some((event) => event.type === "mouse.drag"));
+  assert.deepEqual(events.find((event) => event.type === "typing.delete"), {
+    type: "typing.delete",
+    path: "notes.txt",
+    lines: 2,
+  });
+});
+
+test("live reconcile backspaces indent and closer drift and whole-replaces only as a last resort", async () => {
+  const events = [];
+  const bus = (event) => events.push(event);
+  const indent = new FakeDocument("indent.js", "    hello");
+  activeEditor = new FakeEditor(indent, { autoIndent: false, autoClose: false });
+  const indentTell = await reconcileDocument(activeEditor, "  hello", { bus, rel: "indent.js", live: true });
+  assert.equal(indentTell, false);
+  assert.equal(indent.getText(), "  hello");
+  assert.equal(activeEditor.wholeBufferEdits, 0);
+  assert.equal(activeEditor.apiEdits, 0);
+  assert.deepEqual(events, []);
+
+  events.length = 0;
+  const closer = new FakeDocument("closer.js", "value);\n");
+  activeEditor = new FakeEditor(closer, { autoIndent: false, autoClose: false });
+  const closerTell = await reconcileDocument(activeEditor, "value)\n", { bus, rel: "closer.js", live: true });
+  assert.equal(closerTell, false);
+  assert.equal(closer.getText(), "value)\n");
+  assert.equal(activeEditor.wholeBufferEdits, 0);
+
+  events.length = 0;
+  const word = new FakeDocument("word.js", "cat");
+  activeEditor = new FakeEditor(word, { autoIndent: false, autoClose: false });
+  const wordTell = await reconcileDocument(activeEditor, "dog", { bus, rel: "word.js", live: true, opts: { typingDelayMs: 1, humanize: false } });
+  assert.equal(wordTell, false);
+  assert.equal(word.getText(), "dog");
+  assert.equal(activeEditor.wholeBufferEdits, 0);
+  assert.deepEqual(activeEditor.keystrokes, ["d", "o", "g"]);
+
+  events.length = 0;
+  const messy = new FakeDocument("messy.js", "X");
+  activeEditor = new FakeEditor(messy, { autoIndent: true, autoClose: true });
+  const tell = await reconcileDocument(activeEditor, "{", {
+    bus,
+    rel: "messy.js",
+    live: true,
+    opts: { typingDelayMs: 1, humanize: false },
+  });
+  assert.equal(tell, true);
+  assert.equal(messy.getText(), "{");
+  assert.equal(activeEditor.wholeBufferEdits, 1);
+  assert.deepEqual(events.map((event) => event.type), ["typing.reconciled"]);
+  assert.equal(events[0].path, "messy.js");
+
+  events.length = 0;
+  const rect = { left: 0, top: 0, right: 1600, bottom: 1000 };
+  const drags = [];
+  setHumanInputForTest({
+    enabled: true,
+    async windowRect() { return rect; },
+    async moveTo() {},
+    async dragTo() {
+      drags.push("drag");
+      activeEditor._afterDragWrites = null;
+      activeEditor._deleteSeen = false;
+      activeEditor._snappedAfterDrag = false;
+      activeEditor.selection = new Selection(new Position(0, 0), new Position(0, activeEditor.document.lineAt(0).text.length));
+      activeEditor._afterDragWrites = activeEditor.selectionWrites;
+    },
+    async click() {},
+    async scroll() {},
+    async focus() {},
+  });
+  try {
+    const pointed = new FakeDocument("pointed.js", "cat");
+    activeEditor = new FakeEditor(pointed, { autoIndent: false, autoClose: false });
+    const pointedTell = await reconcileDocument(activeEditor, "dog", {
+      bus,
+      rel: "pointed.js",
+      live: true,
+      opts: { typingDelayMs: 1, humanize: false },
+    });
+    assert.equal(pointedTell, false);
+    assert.equal(pointed.getText(), "dog");
+    assert.equal(activeEditor.wholeBufferEdits, 0);
+    assert.deepEqual(drags, ["drag"]);
+    assert.equal(activeEditor._snappedAfterDrag, false);
+    assert.ok(events.some((event) => event.type === "mouse.drag" && event.reason === "select the text to fix"));
+    assert.ok(!events.some((event) => event.type === "typing.reconciled"));
+  } finally {
+    setHumanInputForTest(null);
+  }
+
+  events.length = 0;
+  const quiet = new FakeDocument("quiet.js", "    hello");
+  activeEditor = new FakeEditor(quiet, { autoIndent: false, autoClose: false });
+  const quietTell = await reconcileDocument(activeEditor, "  hello", { live: false, rel: "quiet.js" });
+  assert.equal(quietTell, true);
+  assert.equal(quiet.getText(), "  hello");
+  assert.equal(activeEditor.wholeBufferEdits, 1);
+  assert.deepEqual(events, []);
+});
+
+test("a diagnostic underline is aimed at, and a clean file is not", async () => {
+  const moves = [];
+  const rect = { left: 0, top: 0, right: 1600, bottom: 1000 };
+  setHumanInputForTest({
+    enabled: true,
+    async windowRect() { return rect; },
+    async moveTo(x, y) { moves.push({ x, y }); },
+    async click() {},
+    async scroll() {},
+    async focus() {},
+  });
+  const doc = new FakeDocument("src/app.js", "const a = 1;\nconst b = 2;\n");
+  doc.uri = { fsPath: doc.fsPath };
+  const editor = new FakeEditor(doc, { autoIndent: false, autoClose: false });
+  editor.options = { fontSize: 16, lineHeight: 22 };
+  const seen = [];
+  vscodeStub.languages = {
+    getDiagnostics() {
+      return [{
+        severity: 0,
+        message: "unused",
+        range: new Range(new Position(1, 6), new Position(1, 7)),
+      }];
+    },
+  };
+  try {
+    const aimed = await aimAtDiagnostic(editor, (event) => seen.push(event), "src/app.js");
+    assert.equal(aimed, true);
+    assert.equal(seen[0].type, "diagnostic.look");
+    assert.equal(seen[0].line, 2);
+    assert.equal(seen[0].path, "src/app.js");
+    assert.ok(seen.some((event) => event.type === "mouse.move" && event.reason === "look at the underlined line"));
+    const expected = estimateEditorLinePoint(editor, 1, { column: 6, exact: true, rect });
+    assert.deepEqual(moves[moves.length - 1], { x: expected.x, y: expected.y });
+
+    moves.length = 0;
+    seen.length = 0;
+    vscodeStub.languages.getDiagnostics = () => [];
+    const clean = await aimAtDiagnostic(editor, (event) => seen.push(event), "src/app.js");
+    assert.equal(clean, false);
+    assert.deepEqual(seen, []);
+    assert.deepEqual(moves, []);
+  } finally {
+    delete vscodeStub.languages;
+    setHumanInputForTest(null);
+  }
+});
+
+test("the explorer hover uses a real folder row and skips a missing one", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "rt-tree-"));
+  fs.mkdirSync(path.join(root, "src"));
+  fs.mkdirSync(path.join(root, "lib"));
+  fs.mkdirSync(path.join(root, ".git"));
+  fs.writeFileSync(path.join(root, "README.md"), "hi\n");
+  const rect = { left: 10, top: 40, right: 400, bottom: 900 };
+  const lib = explorerRowPoint(root, "lib", rect);
+  const src = explorerRowPoint(root, "src", rect);
+  assert.ok(lib && src);
+  assert.ok(src.y > lib.y);
+  assert.equal(lib.x, src.x);
+  assert.equal(explorerRowPoint(root, "missing", rect), null);
+  assert.equal(explorerRowPoint(root, "src", { left: 0, top: 0, right: 200, bottom: 40 }), null);
+});
+
+test("a click that lands is not followed by a selection snap", async () => {
+  const doc = new FakeDocument("src/app.js", "const value = 1;\n");
+  const editor = new FakeEditor(doc, { autoIndent: false, autoClose: false });
+  editor.visibleRanges = [{ start: new Position(0, 0), end: new Position(0, 16) }];
+  editor.options = { fontSize: 16, lineHeight: 22 };
+  const target = new Position(0, 6);
+  let revealed = 0;
+  editor.revealRange = () => { revealed += 1; };
+  const events = [];
+  setHumanInputForTest({
+    enabled: true,
+    async windowRect() { return { left: 0, top: 0, right: 1600, bottom: 1000 }; },
+    async focus() {},
+    async moveTo() {},
+    async click() { editor.selection = new Selection(target, target); },
+  });
+  try {
+    const writesBeforeClick = editor.selectionWrites;
+    await placeCaret(editor, target, true, { bus: (event) => events.push(event), rel: "src/app.js" });
+    assert.equal(editor.selectionWrites, writesBeforeClick + 1);
+    assert.equal(revealed, 0);
+    assert.ok(!events.some((event) => event.type === "mouse.miss"));
+    assert.equal(editor.selection.active.character, 6);
+  } finally {
+    setHumanInputForTest(null);
+  }
+});
+
+test("a caret one column off is nudged with an arrow key", async () => {
+  const doc = new FakeDocument("src/app.js", "const value = 1;\n");
+  const editor = new FakeEditor(doc, { autoIndent: false, autoClose: false });
+  editor.visibleRanges = [{ start: new Position(0, 0), end: new Position(0, 16) }];
+  editor.selection = new Selection(new Position(0, 3), new Position(0, 3));
+  const keys = [];
+  let revealed = 0;
+  editor.revealRange = () => { revealed += 1; };
+  const events = [];
+  setHumanInputForTest({
+    enabled: true,
+    async windowRect() { return { left: 0, top: 0, right: 1600, bottom: 1000 }; },
+    async focus() {},
+    async moveTo() {},
+    async click() {},
+    async key(name) {
+      keys.push(name);
+      if (name === "Left") editor.moveCaret(-1);
+    },
+  });
+  try {
+    const writes = editor.selectionWrites;
+    await placeCaret(editor, new Position(0, 2), true, { bus: (event) => events.push(event) });
+    assert.deepEqual(keys, ["Left"]);
+    assert.equal(editor.selection.active.character, 2);
+    assert.equal(editor.selectionWrites, writes + keys.length);
+    assert.equal(revealed, 0);
+    assert.ok(!events.some((event) => event.type === "mouse.miss"));
+  } finally {
+    setHumanInputForTest(null);
+  }
+});
+
+test("a far caret miss is recorded and only then assigned", async () => {
+  const doc = new FakeDocument("src/app.js", "one\ntwo\nthree\nfour\nfive\n");
+  const editor = new FakeEditor(doc, { autoIndent: false, autoClose: false });
+  editor.selection = new Selection(new Position(0, 0), new Position(0, 0));
+  const events = [];
+  setHumanInputForTest({
+    enabled: true,
+    async windowRect() { return { left: 0, top: 0, right: 1600, bottom: 1000 }; },
+    async focus() {},
+    async moveTo() {},
+    async click() {},
+    async key() {},
+  });
+  try {
+    await placeCaret(editor, new Position(4, 1), true, { bus: (event) => events.push(event), rel: "src/app.js" });
+    assert.equal(events.some((event) => event.type === "mouse.miss"), true);
+    assert.equal(editor.selection.active.line, 4);
+    assert.equal(editor.selection.active.character, 1);
+  } finally {
+    setHumanInputForTest(null);
+  }
+});
+
+test("editor keys are OS keystrokes, and a key that does not land is typed once", async () => {
+  const doc = new FakeDocument("src/app.js", "");
+  activeEditor = new FakeEditor(doc, { autoIndent: false, autoClose: false });
+  const typed = [];
+  setHumanInputForTest({
+    enabled: true,
+    async focus() {},
+    async key(name) {
+      if (name === "Escape") return;
+      if (name === "Return") activeEditor.type("\n");
+    },
+    async typeChar(ch) {
+      typed.push(ch);
+      activeEditor.type(ch);
+    },
+  });
+  try {
+    commandsSeen.length = 0;
+    const text = "let n = 1;\n";
+    await typeText(activeEditor, text, { typingDelayMs: 1, chunkChars: 1, humanize: false, forceTypoOnce: false }, () => {}, "src/app.js");
+    assert.equal(doc.getText(), text);
+    assert.equal(typed.join("") + "\n", text);
+    assert.equal(commandsSeen.includes("type"), false);
+  } finally {
+    setHumanInputForTest(null);
+  }
+
+  const missed = new FakeDocument("src/miss.js", "");
+  activeEditor = new FakeEditor(missed, { autoIndent: false, autoClose: false });
+  const events = [];
+  setHumanInputForTest({
+    enabled: true,
+    async focus() {},
+    async key() {},
+    async typeChar() {},
+  });
+  try {
+    commandsSeen.length = 0;
+    await typeText(activeEditor, "ab", { typingDelayMs: 1, chunkChars: 1, humanize: false, forceTypoOnce: false }, (event) => events.push(event), "src/miss.js");
+    assert.equal(missed.getText(), "ab");
+    assert.equal(events.filter((event) => event.type === "typing.key.missed").length, 2);
+    assert.equal(commandsSeen.filter((command) => command === "type").length, 2);
+  } finally {
+    setHumanInputForTest(null);
+  }
+
+  const late = new FakeDocument("src/late.js", "");
+  activeEditor = new FakeEditor(late, { autoIndent: false, autoClose: false });
+  setHumanInputForTest({
+    enabled: true,
+    async focus() {},
+    async key() {},
+    async typeChar(ch) {
+      setTimeout(() => activeEditor.type(ch), 20);
+    },
+  });
+  try {
+    commandsSeen.length = 0;
+    await typeText(activeEditor, "erkjgd", { typingDelayMs: 1, chunkChars: 2, humanize: false, forceTypoOnce: false }, () => {}, "src/late.js");
+    assert.equal(late.getText(), "erkjgd");
+    assert.equal(commandsSeen.includes("type"), false);
+  } finally {
+    setHumanInputForTest(null);
+  }
+});
+
+test("the first check keeps one typed punctuation slip, and a clean file can grow one", async () => {
+  const root = workspace({ "src/app.js": "const value = 1:\nconst namd = 2;\n" });
+  const pending = new Map([["src/app.js", "const value = 1;\nconst name = 2;\n"]]);
+  const opts = { _pendingReview: pending, typingDelayMs: 1, humanize: false };
+  const events = [];
+  await reviewPendingTypos(root, opts, (event) => events.push(event), { keepOneSyntax: true });
+  const disk = fs.readFileSync(path.join(root, "src/app.js"), "utf8");
+  assert.match(disk, /1:/);
+  assert.match(disk, /const name/);
+  assert.equal(pending.get("src/app.js"), "const value = 1;\nconst name = 2;\n");
+  assert.equal(opts._heldSyntax.rel, "src/app.js");
+  assert.equal(events.some((event) => event.type === "review.held"), true);
+
+  await reviewPendingTypos(root, opts, () => {});
+  assert.equal(fs.readFileSync(path.join(root, "src/app.js"), "utf8"), "const value = 1;\nconst name = 2;\n");
+  assert.equal(pending.size, 0);
+
+  const planted = workspace({ "src/plain.js": "const value = 1;\n" });
+  const plantOpts = { _pendingReview: new Map(), typingDelayMs: 1, humanize: false };
+  const plantedEvents = [];
+  await ensureHeldSyntax(planted, plantOpts, (event) => plantedEvents.push(event), ["src/plain.js"]);
+  assert.match(fs.readFileSync(path.join(planted, "src/plain.js"), "utf8"), /1:/);
+  assert.equal(plantOpts._pendingReview.get("src/plain.js"), "const value = 1;\n");
+  assert.equal(plantedEvents.some((event) => event.type === "review.held" && event.wrong === ":"), true);
 });

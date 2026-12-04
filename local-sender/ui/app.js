@@ -4,7 +4,6 @@
   const SPEED_KEY = "remoteTypist.speed";
   const SCRIPTED_KEY = "remoteTypist.scripted";
 
-  // Model and LLM endpoint are left to the friend PC's own settings.
   const DEFAULT_OPTIONS = {
     typingDelayMs: 96,
     chunkChars: 1,
@@ -33,6 +32,8 @@
     btnResume: $("btnResume"),
     btnCancel: $("btnCancel"),
     btnClear: $("btnClear"),
+    btnCopyNarration: $("btnCopyNarration"),
+    btnCopySolution: $("btnCopySolution"),
     speedDelay: $("speedDelay"),
     speedChunk: $("speedChunk"),
     speedValue: $("speedValue"),
@@ -40,6 +41,9 @@
     optFailFirst: $("optFailFirst"),
     optTypo: $("optTypo"),
     scriptedNote: $("scriptedNote"),
+    solutionNote: $("solutionNote"),
+    solutionTabs: $("solutionTabs"),
+    solutionCode: $("solutionCode"),
   };
 
   let jobId = null;
@@ -48,7 +52,10 @@
   let abortStream = null;
   let saveTimer = null;
   let speedTimer = null;
-  let eventsSeen = 0; // events received for the current job, so an answer can be read from there on
+  let eventsSeen = 0;
+  let lastNarrationText = "";
+  let solutionFiles = [];
+  let solutionIndex = 0;
 
   function setState(name) {
     els.state.textContent = name;
@@ -69,7 +76,7 @@
   }
 
   function toneFor(type) {
-    if (type === "job.done") return "tone-ok";
+    if (type === "job.done" || type === "solution") return "tone-ok";
     if (type === "problem.updated" || type === "prompt.steering" || type === "prompt.applied") return "tone-info";
     if (type === "options.updated") return "tone-info";
     if (type === "options.ignored" || type === "tools.missing" || type === "tools.install.blocked") return "tone-warn";
@@ -79,9 +86,28 @@
     return "";
   }
 
+  async function copyText(text) {
+    const value = String(text || "");
+    if (!value) return false;
+    try {
+      await navigator.clipboard.writeText(value);
+      return true;
+    } catch (_) {
+      const area = document.createElement("textarea");
+      area.value = value;
+      document.body.appendChild(area);
+      area.select();
+      const ok = document.execCommand("copy");
+      area.remove();
+      return ok;
+    }
+  }
+
   function appendEvent(event) {
     const pair = event.narration || { en: event.type, fr: event.type };
     if (!pair.en && !pair.fr) return;
+
+    lastNarrationText = [pair.en, pair.fr].filter(Boolean).join("\n\n");
 
     const card = document.createElement("article");
     card.className = `card ${toneFor(event.type || "")}`.trim();
@@ -90,14 +116,16 @@
     }
     const time = (event.at || "").slice(11, 19) || "--:--:--";
     card.innerHTML = `
-      <div class="top"><span>${time}</span><span>${event.type || ""}</span></div>
+      <div class="top">
+        <span>${time} · ${escapeHtml(event.type || "")}</span>
+        <button type="button" class="ghost copy-mini" data-copy="card">Copy</button>
+      </div>
       <div class="lines">
         <div class="line en"><span class="lang">EN</span><span>${escapeHtml(pair.en)}</span></div>
         <div class="line fr"><span class="lang">FR</span><span>${escapeHtml(pair.fr)}</span></div>
       </div>
     `;
 
-    // Failed setup/install steps show their output too, so the reason is visible.
     const showsOutput = event.type === "build.end" || event.type === "test.end"
       || ((event.type === "setup.end" || event.type === "install.end") && event.exitCode !== 0);
     if (showsOutput && event.output) {
@@ -107,85 +135,58 @@
       card.appendChild(extra);
     }
 
+    card.querySelector("[data-copy=card]").addEventListener("click", async () => {
+      const ok = await copyText([pair.en, pair.fr].filter(Boolean).join("\n\n"));
+      const btn = card.querySelector("[data-copy=card]");
+      if (btn) btn.textContent = ok ? "Copied" : "Failed";
+      setTimeout(() => { if (btn) btn.textContent = "Copy"; }, 1200);
+    });
+
     els.feed.appendChild(card);
-    // Show only the previous and current narration step, not the whole history.
     trimFeed();
   }
 
-  /* ---------------- narration pacing ---------------- */
+  /* ---------------- live narration ---------------- */
 
-  // The friend PC emits several events a second (every mouse move, every few
-  // keystrokes). Shown raw, nothing stays on screen long enough to read. So the
-  // feed advances once every 5–10 seconds: updates that explain something
-  // (the plan, a section being written, a result, a failure) are shown in
-  // order and never skipped; minor ones only fill a silence, latest first.
-  const MIN_GAP_MS = 5000;
-  const MAX_GAP_MS = 10000;
-  const MAX_WAITING = 8;
-  let waiting = []; // significant events, oldest first
-  let filler = null; // the most recent minor event
-  let lastShownAt = 0;
-
-  // 5: must be seen (state changes, answers).  4: the thread of the session, shown in order.
-  // 3: supporting detail, shown when nothing above is waiting.  2: only to break a long silence.
-  // 0: mechanics (cursor moves, clicks, keystroke counts) are never narrated; a person does not announce those.
+  // Spoken steps of the work. Cursor noise and per-keystroke counts stay off the feed.
   const WEIGHT = {
-    "job.done": 5, error: 5, "tools.install.blocked": 5, "job.paused": 5, "job.resumed": 5,
+    "job.done": 5, solution: 5, error: 5, "tools.install.blocked": 5, "job.paused": 5, "job.resumed": 5,
     "job.cancel.requested": 5, "prompt.steering": 5, "prompt.applied": 5,
     "question.received": 5, answer: 5, "answer.highlight": 5, "answer.failed": 5,
 
-    "job.started": 4, "explore.scan": 4, "round.start": 4, plan: 4, narrate: 4, "file.open": 4,
-    "typing.section": 4, "review.start": 4, "review.done": 4, "setup.start": 4, "build.start": 4,
+    "job.started": 4, "explore.scan": 4, planning: 4, "round.start": 4, plan: 4, narrate: 4, "file.open": 4,
+    "typing.section": 4, "review.start": 4, "review.held": 4, "review.done": 4, "setup.start": 4, "build.start": 4,
     "build.end": 4, "test.start": 4, "test.end": 4, "round.failed": 4, "setup.recovery": 4,
-    "tools.missing": 4, "tools.install.done": 4, "typing.typo": 4, "problem.updated": 4, "options.ignored": 4,
+    "tools.missing": 4, "tools.install.done": 4, "problem.updated": 4, "options.ignored": 4,
+    "serve.started": 4, "serve.failed": 4, "diagnostic.look": 4,
 
-    "file.create.start": 3, "file.create.naming": 3, "folder.create.naming": 3, "file.create.retry": 3,
-    "review.fix": 3, "setup.end": 3, "install.start": 3, "install.end": 3, "options.updated": 3,
-    "typing.typo.fixed": 3, "file.backup": 3, "demo.notice": 3,
+    "file.create.start": 3, "file.create.naming": 3, "folder.create.naming": 3, "folder.create.done": 3,
+    "file.create.retry": 3, "file.create.fallback": 3, "file.backup": 3, "file.backup.failed": 3,
+    "review.fix": 3, "setup.end": 3, "setup.skip": 3, "build.skip": 3, "test.skip": 3,
+    "install.start": 3, "install.end": 3, "options.updated": 3, "demo.notice": 3,
+    "typing.delete": 3, "typing.undo": 3,
+    "human.input.ready": 3, "human.input.unavailable": 3,
+    "typing.syntax": 3,
+    "typing.typo": 2, "typing.typo.fixed": 2,
 
-    "mouse.move": 0, "mouse.click": 0, "mouse.scroll": 0, "mouse.decision": 0, "mouse.idle": 0,
-    "typing.progress": 0, "typing.delete": 0, "typing.reconciled": 0, save: 0, "options.applied": 0,
-    "human.input.ready": 0, "file.create.done": 0, "file.initial": 0, "answer.done": 0, "setup.skip": 0,
+    "mouse.move": 0, "mouse.click": 0, "mouse.drag": 0, "mouse.scroll": 0, "mouse.decision": 0, "mouse.idle": 0,
+    "mouse.miss": 0, "typing.key.missed": 0,
+    "typing.progress": 0, "typing.reconciled": 0, save: 0, "options.applied": 0,
+    "file.create.done": 0, "file.initial": 0, "answer.done": 0,
   };
   const weightOf = (event) => (event.type in WEIGHT ? WEIGHT[event.type] : 2);
 
   function queueNarration(event) {
     const pair = event.narration || {};
     if (!pair.en && !pair.fr) return;
-    if (weightOf(event) === 0) return;
-    if (weightOf(event) >= 4) {
-      waiting.push(event);
-      // In a burst, let go of the oldest non-critical update rather than fall far behind the friend PC.
-      while (waiting.length > MAX_WAITING) {
-        const droppable = waiting.findIndex((queued) => weightOf(queued) < 5);
-        waiting.splice(droppable >= 0 ? droppable : 0, 1);
-      }
-    } else if (!filler || weightOf(event) >= weightOf(filler)) {
-      filler = event;
-    }
-  }
-
-  function pumpNarration() {
-    const gap = Date.now() - lastShownAt;
-    if (gap < MIN_GAP_MS) return;
-    let next = null;
-    if (waiting.length) next = waiting.shift();
-    else if (filler && (weightOf(filler) >= 3 || gap >= MAX_GAP_MS)) next = filler;
-    if (!next) return;
-    filler = null; // anything minor that was waiting is stale once a newer update is on screen
-    lastShownAt = Date.now();
-    appendEvent(next);
+    if (weightOf(event) < 3) return;
+    appendEvent(event);
   }
 
   function resetNarration() {
-    waiting = [];
-    filler = null;
-    lastShownAt = 0;
+    lastNarrationText = "";
   }
 
-  setInterval(pumpNarration, 250);
-
-  /** Keep at most two cards: the step before and the current one. */
   function trimFeed() {
     while (els.feed.childElementCount > 2) {
       els.feed.removeChild(els.feed.firstElementChild);
@@ -225,10 +226,63 @@
     };
   }
 
-  /* ---------------- scripted steps (first failure, typo) ---------------- */
+  /* ---------------- solution panel ---------------- */
 
-  // Both are fixed when a job starts: the friend PC reads them once, so the
-  // checkboxes are locked while a job runs and apply to the next one.
+  function showSolution(files, summary) {
+    solutionFiles = Array.isArray(files) ? files.filter((f) => f && f.path) : [];
+    solutionIndex = 0;
+    els.btnCopySolution.disabled = !solutionFiles.length;
+    if (!solutionFiles.length) {
+      els.solutionTabs.hidden = true;
+      els.solutionCode.hidden = true;
+      els.solutionNote.textContent = summary
+        ? `Job finished, but no solution files were attached. ${summary}`
+        : "No solution files yet.";
+      return;
+    }
+    els.solutionNote.textContent = summary
+      ? `${summary} — ${solutionFiles.length} file(s).`
+      : `Precise solution · ${solutionFiles.length} file(s).`;
+    els.solutionTabs.hidden = false;
+    els.solutionCode.hidden = false;
+    els.solutionTabs.innerHTML = "";
+    solutionFiles.forEach((file, index) => {
+      const tab = document.createElement("button");
+      tab.type = "button";
+      tab.className = `tab${index === 0 ? " active" : ""}`;
+      tab.textContent = file.path;
+      tab.addEventListener("click", () => {
+        solutionIndex = index;
+        for (const child of els.solutionTabs.children) child.classList.remove("active");
+        tab.classList.add("active");
+        els.solutionCode.textContent = String(file.content || "");
+      });
+      els.solutionTabs.appendChild(tab);
+    });
+    els.solutionCode.textContent = String(solutionFiles[0].content || "");
+  }
+
+  function formatSolutionCopy() {
+    if (!solutionFiles.length) return "";
+    return solutionFiles.map((file) => {
+      const body = String(file.content || "");
+      return `// ===== ${file.path} =====\n${body}`;
+    }).join("\n\n");
+  }
+
+  function clearSolution() {
+    solutionFiles = [];
+    solutionIndex = 0;
+    els.btnCopySolution.disabled = true;
+    els.solutionTabs.hidden = true;
+    els.solutionTabs.innerHTML = "";
+    els.solutionCode.hidden = true;
+    els.solutionCode.textContent = "";
+    els.solutionNote.textContent = "The precise solution for the current problem appears here before typing starts.";
+  }
+
+  /* ---------------- scripted steps ---------------- */
+
   function currentScripted() {
     return {
       requireFailThenPass: els.optFailFirst.checked,
@@ -246,7 +300,9 @@
       requireFailThenPass
         ? "the first build/test run will fail once before the fix passes"
         : "the job finishes on its first passing run",
-      forceTypoOnce ? "one typo is typed and corrected" : "no scripted typo",
+      forceTypoOnce
+        ? "about 5–6 slips per 10 lines are fixed at once; about 1 typo per 10 lines and 1 syntax error per 20 lines wait until the read-back before build"
+        : "no typing slips",
     ];
     els.scriptedNote.textContent = `Next job: ${parts.join("; ")}.`;
   }
@@ -269,7 +325,7 @@
     describeScripted();
   }
 
-  /* ---------------- speed control ---------------- */
+  /* ---------------- speed ---------------- */
 
   function clampInt(value, min, max, fallback) {
     const n = Math.round(Number(value));
@@ -299,7 +355,6 @@
     showSpeed();
   }
 
-  /** Push the current speed to the friend PC; takes effect on its next keystroke. */
   async function sendSpeed() {
     const speed = currentSpeed();
     try {
@@ -401,7 +456,6 @@
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || res.statusText);
-      // Show which model and LLM host the friend PC will call, so a provider mix-up is visible up front.
       const llm = [data.model, data.llmHost].filter(Boolean).join(" @ ");
       els.health.textContent = data.mock
         ? "ok (mock)"
@@ -424,11 +478,6 @@
     if (!res.ok) throw new Error(data.error || `${action} failed`);
   }
 
-  /**
-   * Read a job's event stream from event number `since`, handing each event to
-   * `onEvent`; reading stops when it returns true. `eventsSeen` keeps count so a
-   * later read (an answer after the job has ended) can pick up where this left off.
-   */
   async function readEvents(id, since, controller, onEvent) {
     const res = await fetch(`/api/proxy/job/${encodeURIComponent(id)}/events`, {
       method: "POST",
@@ -458,11 +507,31 @@
     }
   }
 
-  /**
-   * Ask a question about the project of the current (or last) job. The answer
-   * comes back as narration; the friend PC highlights the code it refers to.
-   * A requirement change is "Send now"; this changes nothing in the code.
-   */
+  function handleLiveEvent(event) {
+    if (event.type === "solution") {
+      showSolution(event.files || [], event.summary || "");
+    }
+    if (event.type === "job.paused") {
+      paused = true;
+      setState("paused");
+      syncButtons();
+    }
+    if (event.type === "job.resumed" || event.type === "prompt.steering") {
+      paused = false;
+      setState("running");
+      syncButtons();
+    }
+    queueNarration(event);
+    if (event.type === "job.done") {
+      running = false;
+      paused = false;
+      setState(event.status === "success" ? "success" : "failed");
+      syncButtons();
+      return true;
+    }
+    return false;
+  }
+
   async function askNow() {
     const question = els.promptText.value.trim();
     if (!question) {
@@ -482,9 +551,8 @@
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || "question was not accepted");
     els.promptNote.textContent = "Question sent. The answer appears in the narration below.";
-    if (running) return; // the job's own stream is open and will carry the answer
+    if (running) return;
 
-    // The job has ended, so its stream is closed: read just the events that follow the question.
     const controller = new AbortController();
     const since = Number.isFinite(Number(data.events)) ? Number(data.events) : eventsSeen;
     try {
@@ -510,6 +578,7 @@
     setState("running");
     syncButtons();
     resetNarration();
+    clearSolution();
 
     try {
       const res = await fetch("/api/proxy/job", {
@@ -525,28 +594,7 @@
 
       abortStream = new AbortController();
       eventsSeen = 0;
-      await readEvents(jobId, 0, abortStream, (event) => {
-        if (event.type === "job.paused") {
-          paused = true;
-          setState("paused");
-          syncButtons();
-        }
-        if (event.type === "job.resumed" || event.type === "prompt.steering") {
-          paused = false;
-          setState("running");
-          syncButtons();
-        }
-        // State and buttons above react at once; the narration itself is paced for reading.
-        queueNarration(event);
-        if (event.type === "job.done") {
-          running = false;
-          paused = false;
-          setState(event.status === "success" ? "success" : "failed");
-          syncButtons();
-          return true; // stop reading
-        }
-        return false;
-      });
+      await readEvents(jobId, 0, abortStream, handleLiveEvent);
     } catch (err) {
       if (err.name !== "AbortError") {
         appendEvent({
@@ -582,6 +630,16 @@
     els.feed.innerHTML = "";
     resetNarration();
   });
+  els.btnCopyNarration.addEventListener("click", async () => {
+    const ok = await copyText(lastNarrationText);
+    els.btnCopyNarration.textContent = ok ? "Copied" : "Nothing yet";
+    setTimeout(() => { els.btnCopyNarration.textContent = "Copy"; }, 1200);
+  });
+  els.btnCopySolution.addEventListener("click", async () => {
+    const ok = await copyText(formatSolutionCopy());
+    els.btnCopySolution.textContent = ok ? "Copied" : "Copy failed";
+    setTimeout(() => { els.btnCopySolution.textContent = "Copy solution"; }, 1200);
+  });
   els.speedDelay.addEventListener("input", scheduleSpeed);
   els.speedChunk.addEventListener("input", scheduleSpeed);
   els.optFailFirst.addEventListener("change", saveScripted);
@@ -599,6 +657,10 @@
     restorePrompt();
     restoreSpeed();
     restoreScripted();
+    try {
+      localStorage.removeItem("remoteTypist.telegram");
+      localStorage.removeItem("remoteTypist.readMsPerWord");
+    } catch (_) { /* ignore */ }
     if (!els.promptText.value.trim()) {
       await loadExample().catch(console.error);
     }

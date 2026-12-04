@@ -7,20 +7,22 @@
  *
  * Proxies job start / events / pause / resume / cancel / steer / speed to the
  * friend machine and enriches the SSE stream with EN + FR first-person narration.
+ *
+ * Also usable as a library (Electron desktop shell):
+ *   const { startUiServer, stopUiServer } = require("./ui-server");
+ *   const { port, url } = await startUiServer();
  */
 
 const http = require("http");
 const fs = require("fs");
 const path = require("path");
+const { PORTS } = require("@remote-typist/core");
 const { narratePair } = require("./narration");
 
-const PORT = Number(process.env.UI_PORT || 8790);
+const DEFAULT_PORT = Number(process.env.UI_PORT || PORTS.operatorUi);
 const UI_DIR = path.join(__dirname, "ui");
 const EXAMPLE_JOB = path.join(__dirname, "example-job.json");
 const MAX_BODY_BYTES = 12 * 1024 * 1024;
-// Only this page may drive the proxy: it forwards the bearer token to the friend PC.
-const ALLOWED_HOSTS = new Set([`127.0.0.1:${PORT}`, `localhost:${PORT}`]);
-const ALLOWED_ORIGINS = new Set([`http://127.0.0.1:${PORT}`, `http://localhost:${PORT}`]);
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -29,6 +31,9 @@ const MIME = {
   ".json": "application/json; charset=utf-8",
   ".svg": "image/svg+xml",
 };
+
+/** @type {{ server: import("http").Server, port: number, url: string } | null} */
+let active = null;
 
 function json(res, code, value) {
   res.writeHead(code, { "content-type": "application/json; charset=utf-8" });
@@ -59,17 +64,24 @@ async function readJson(req) {
   return JSON.parse(raw);
 }
 
+function allowlistsForPort(port) {
+  return {
+    hosts: new Set([`127.0.0.1:${port}`, `localhost:${port}`]),
+    origins: new Set([`http://127.0.0.1:${port}`, `http://localhost:${port}`]),
+  };
+}
+
 /**
  * Reject requests that did not come from this UI. Another web page open in the
  * same browser could otherwise post to 127.0.0.1 and use the proxy.
  */
-function rejectForeignRequest(req, res) {
-  if (!ALLOWED_HOSTS.has(String(req.headers.host || "").toLowerCase())) {
+function rejectForeignRequest(req, res, allowed) {
+  if (!allowed.hosts.has(String(req.headers.host || "").toLowerCase())) {
     json(res, 403, { error: "unexpected Host header" });
     return true;
   }
   const origin = req.headers.origin;
-  if (origin && !ALLOWED_ORIGINS.has(origin)) {
+  if (origin && !allowed.origins.has(origin)) {
     json(res, 403, { error: "cross-origin requests are not allowed" });
     return true;
   }
@@ -116,175 +128,255 @@ async function proxyJson(friendUrl, token, method, body) {
   return { status: response.status, data };
 }
 
-const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url, `http://127.0.0.1:${PORT}`);
+function createRequestHandler(port) {
+  const allowed = allowlistsForPort(port);
+  return async function handleRequest(req, res) {
+    const url = new URL(req.url, `http://127.0.0.1:${port}`);
 
-  try {
-    if (rejectForeignRequest(req, res)) return;
+    try {
+      if (rejectForeignRequest(req, res, allowed)) return;
 
-    if (url.pathname === "/api/example-job" && req.method === "GET") {
-      return json(res, 200, JSON.parse(fs.readFileSync(EXAMPLE_JOB, "utf8")));
-    }
-
-    if (url.pathname === "/api/proxy/health" && req.method === "POST") {
-      const { server: friend, token } = await readJson(req);
-      if (!friend) return json(res, 400, { error: "server required" });
-      // With the token the friend PC also reports its repo root and model.
-      const proxied = await proxyJson(`${String(friend).replace(/\/$/, "")}/health`, token, "GET");
-      return json(res, proxied.status, proxied.data);
-    }
-
-    if (url.pathname === "/api/proxy/job" && req.method === "POST") {
-      const body = await readJson(req);
-      const friend = String(body.server || "").replace(/\/$/, "");
-      if (!friend || !body.token) return json(res, 400, { error: "server and token required" });
-      if (!body.job || !body.job.problem) return json(res, 400, { error: "job.problem required" });
-      const proxied = await proxyJson(`${friend}/api/job`, body.token, "POST", body.job);
-      return json(res, proxied.status, proxied.data);
-    }
-
-    const problemProxy = url.pathname.match(/^\/api\/proxy\/job\/([^/]+)\/problem$/);
-    if (problemProxy && req.method === "POST") {
-      const jobId = encodeURIComponent(decodeURIComponent(problemProxy[1]));
-      const body = await readJson(req);
-      const friend = String(body.server || "").replace(/\/$/, "");
-      if (!friend || !body.token) return json(res, 400, { error: "server and token required" });
-      if (!body.problem || typeof body.problem !== "string") {
-        return json(res, 400, { error: "problem required" });
-      }
-      const proxied = await proxyJson(
-        `${friend}/api/job/${jobId}/problem`,
-        body.token,
-        "POST",
-        { problem: body.problem }
-      );
-      return json(res, proxied.status, proxied.data);
-    }
-
-    const steerProxy = url.pathname.match(/^\/api\/proxy\/job\/([^/]+)\/steer$/);
-    if (steerProxy && req.method === "POST") {
-      const jobId = encodeURIComponent(decodeURIComponent(steerProxy[1]));
-      const body = await readJson(req);
-      const friend = String(body.server || "").replace(/\/$/, "");
-      if (!friend || !body.token) return json(res, 400, { error: "server and token required" });
-      const proxied = await proxyJson(
-        `${friend}/api/job/${jobId}/steer`,
-        body.token,
-        "POST",
-        { problem: body.problem, prompt: body.prompt }
-      );
-      return json(res, proxied.status, proxied.data);
-    }
-
-    // A question about the project: answered as narration, with the code highlighted on the friend PC.
-    const askProxy = url.pathname.match(/^\/api\/proxy\/job\/([^/]+)\/ask$/);
-    if (askProxy && req.method === "POST") {
-      const jobId = encodeURIComponent(decodeURIComponent(askProxy[1]));
-      const body = await readJson(req);
-      const friend = String(body.server || "").replace(/\/$/, "");
-      if (!friend || !body.token) return json(res, 400, { error: "server and token required" });
-      if (!body.question || typeof body.question !== "string") return json(res, 400, { error: "question required" });
-      const proxied = await proxyJson(`${friend}/api/job/${jobId}/ask`, body.token, "POST", { question: body.question });
-      return json(res, proxied.status, proxied.data);
-    }
-
-    // Live speed control: forwarded as-is; the friend PC validates and clamps.
-    const optionsProxy = url.pathname.match(/^\/api\/proxy\/job\/([^/]+)\/options$/);
-    if (optionsProxy && req.method === "POST") {
-      const jobId = encodeURIComponent(decodeURIComponent(optionsProxy[1]));
-      const body = await readJson(req);
-      const friend = String(body.server || "").replace(/\/$/, "");
-      if (!friend || !body.token) return json(res, 400, { error: "server and token required" });
-      const proxied = await proxyJson(
-        `${friend}/api/job/${jobId}/options`,
-        body.token,
-        "POST",
-        { typingDelayMs: body.typingDelayMs, chunkChars: body.chunkChars }
-      );
-      return json(res, proxied.status, proxied.data);
-    }
-
-    const actionMatch = url.pathname.match(/^\/api\/proxy\/job\/([^/]+)\/(pause|resume|cancel)$/);
-    if (actionMatch && req.method === "POST") {
-      const jobId = encodeURIComponent(decodeURIComponent(actionMatch[1]));
-      const action = actionMatch[2];
-      const body = await readJson(req);
-      const friend = String(body.server || "").replace(/\/$/, "");
-      if (!friend || !body.token) return json(res, 400, { error: "server and token required" });
-      const proxied = await proxyJson(`${friend}/api/job/${jobId}/${action}`, body.token, "POST");
-      return json(res, proxied.status, proxied.data);
-    }
-
-    const eventsMatch = url.pathname.match(/^\/api\/proxy\/job\/([^/]+)\/events$/);
-    if (eventsMatch && req.method === "POST") {
-      const jobId = encodeURIComponent(decodeURIComponent(eventsMatch[1]));
-      const body = await readJson(req);
-      const friend = String(body.server || "").replace(/\/$/, "");
-      if (!friend || !body.token) return json(res, 400, { error: "server and token required" });
-
-      // Stop reading from the friend PC as soon as the browser goes away.
-      const upstreamAbort = new AbortController();
-      res.on("close", () => upstreamAbort.abort());
-
-      // `since` skips events the page already has (used to read just an answer after a job has ended).
-      const since = Math.max(0, Math.floor(Number(body.since) || 0));
-      const upstream = await fetch(`${friend}/api/job/${jobId}/events${since ? `?since=${since}` : ""}`, {
-        headers: { authorization: `Bearer ${body.token}` },
-        signal: upstreamAbort.signal,
-      });
-      if (!upstream.ok || !upstream.body) {
-        return json(res, upstream.status, { error: `upstream events failed: ${upstream.status}` });
+      if (url.pathname === "/api/example-job" && req.method === "GET") {
+        return json(res, 200, JSON.parse(fs.readFileSync(EXAMPLE_JOB, "utf8")));
       }
 
-      res.writeHead(200, {
-        "content-type": "text/event-stream; charset=utf-8",
-        "cache-control": "no-cache",
-        connection: "keep-alive",
-      });
+      if (url.pathname === "/api/proxy/health" && req.method === "POST") {
+        const { server: friend, token } = await readJson(req);
+        if (!friend) return json(res, 400, { error: "server required" });
+        // With the token the friend PC also reports its repo root and model.
+        const proxied = await proxyJson(`${String(friend).replace(/\/$/, "")}/health`, token, "GET");
+        return json(res, proxied.status, proxied.data);
+      }
 
-      const reader = upstream.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
+      if (url.pathname === "/api/proxy/job" && req.method === "POST") {
+        const body = await readJson(req);
+        const friend = String(body.server || "").replace(/\/$/, "");
+        if (!friend || !body.token) return json(res, 400, { error: "server and token required" });
+        if (!body.job || !body.job.problem) return json(res, 400, { error: "job.problem required" });
+        const proxied = await proxyJson(`${friend}/api/job`, body.token, "POST", body.job);
+        return json(res, proxied.status, proxied.data);
+      }
 
-      try {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const blocks = buffer.split("\n\n");
-          buffer = blocks.pop() || "";
-          for (const block of blocks) {
-            const line = block.split("\n").find((l) => l.startsWith("data: "));
-            if (!line) continue;
-            let event;
-            try {
-              event = JSON.parse(line.slice(6));
-            } catch (_) {
-              continue;
-            }
-            event.narration = narratePair(event);
-            res.write(`data: ${JSON.stringify(event)}\n\n`);
-          }
+      const problemProxy = url.pathname.match(/^\/api\/proxy\/job\/([^/]+)\/problem$/);
+      if (problemProxy && req.method === "POST") {
+        const jobId = encodeURIComponent(decodeURIComponent(problemProxy[1]));
+        const body = await readJson(req);
+        const friend = String(body.server || "").replace(/\/$/, "");
+        if (!friend || !body.token) return json(res, 400, { error: "server and token required" });
+        if (!body.problem || typeof body.problem !== "string") {
+          return json(res, 400, { error: "problem required" });
         }
-      } catch (err) {
-        if (!upstreamAbort.signal.aborted) throw err;
+        const proxied = await proxyJson(
+          `${friend}/api/job/${jobId}/problem`,
+          body.token,
+          "POST",
+          { problem: body.problem }
+        );
+        return json(res, proxied.status, proxied.data);
       }
-      return res.end();
+
+      const steerProxy = url.pathname.match(/^\/api\/proxy\/job\/([^/]+)\/steer$/);
+      if (steerProxy && req.method === "POST") {
+        const jobId = encodeURIComponent(decodeURIComponent(steerProxy[1]));
+        const body = await readJson(req);
+        const friend = String(body.server || "").replace(/\/$/, "");
+        if (!friend || !body.token) return json(res, 400, { error: "server and token required" });
+        const proxied = await proxyJson(
+          `${friend}/api/job/${jobId}/steer`,
+          body.token,
+          "POST",
+          { problem: body.problem, prompt: body.prompt }
+        );
+        return json(res, proxied.status, proxied.data);
+      }
+
+      // A question about the project: answered as narration, with the code highlighted on the friend PC.
+      const askProxy = url.pathname.match(/^\/api\/proxy\/job\/([^/]+)\/ask$/);
+      if (askProxy && req.method === "POST") {
+        const jobId = encodeURIComponent(decodeURIComponent(askProxy[1]));
+        const body = await readJson(req);
+        const friend = String(body.server || "").replace(/\/$/, "");
+        if (!friend || !body.token) return json(res, 400, { error: "server and token required" });
+        if (!body.question || typeof body.question !== "string") return json(res, 400, { error: "question required" });
+        const proxied = await proxyJson(`${friend}/api/job/${jobId}/ask`, body.token, "POST", { question: body.question });
+        return json(res, proxied.status, proxied.data);
+      }
+
+      // Live speed control: forwarded as-is; the friend PC validates and clamps.
+      const optionsProxy = url.pathname.match(/^\/api\/proxy\/job\/([^/]+)\/options$/);
+      if (optionsProxy && req.method === "POST") {
+        const jobId = encodeURIComponent(decodeURIComponent(optionsProxy[1]));
+        const body = await readJson(req);
+        const friend = String(body.server || "").replace(/\/$/, "");
+        if (!friend || !body.token) return json(res, 400, { error: "server and token required" });
+        const proxied = await proxyJson(
+          `${friend}/api/job/${jobId}/options`,
+          body.token,
+          "POST",
+          { typingDelayMs: body.typingDelayMs, chunkChars: body.chunkChars }
+        );
+        return json(res, proxied.status, proxied.data);
+      }
+
+      const actionMatch = url.pathname.match(/^\/api\/proxy\/job\/([^/]+)\/(pause|resume|cancel)$/);
+      if (actionMatch && req.method === "POST") {
+        const jobId = encodeURIComponent(decodeURIComponent(actionMatch[1]));
+        const action = actionMatch[2];
+        const body = await readJson(req);
+        const friend = String(body.server || "").replace(/\/$/, "");
+        if (!friend || !body.token) return json(res, 400, { error: "server and token required" });
+        const proxied = await proxyJson(`${friend}/api/job/${jobId}/${action}`, body.token, "POST");
+        return json(res, proxied.status, proxied.data);
+      }
+
+      const eventsMatch = url.pathname.match(/^\/api\/proxy\/job\/([^/]+)\/events$/);
+      if (eventsMatch && req.method === "POST") {
+        const jobId = encodeURIComponent(decodeURIComponent(eventsMatch[1]));
+        const body = await readJson(req);
+        const friend = String(body.server || "").replace(/\/$/, "");
+        if (!friend || !body.token) return json(res, 400, { error: "server and token required" });
+
+        // Stop reading from the friend PC as soon as the browser goes away.
+        const upstreamAbort = new AbortController();
+        res.on("close", () => upstreamAbort.abort());
+
+        // `since` skips events the page already has (used to read just an answer after a job has ended).
+        const since = Math.max(0, Math.floor(Number(body.since) || 0));
+        const upstream = await fetch(`${friend}/api/job/${jobId}/events${since ? `?since=${since}` : ""}`, {
+          headers: { authorization: `Bearer ${body.token}` },
+          signal: upstreamAbort.signal,
+        });
+        if (!upstream.ok || !upstream.body) {
+          return json(res, upstream.status, { error: `upstream events failed: ${upstream.status}` });
+        }
+
+        res.writeHead(200, {
+          "content-type": "text/event-stream; charset=utf-8",
+          "cache-control": "no-cache",
+          connection: "keep-alive",
+        });
+
+        const reader = upstream.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            const blocks = buffer.split("\n\n");
+            buffer = blocks.pop() || "";
+            for (const block of blocks) {
+              const line = block.split("\n").find((l) => l.startsWith("data: "));
+              if (!line) continue;
+              let event;
+              try {
+                event = JSON.parse(line.slice(6));
+              } catch (_) {
+                continue;
+              }
+              event.narration = narratePair(event);
+              res.write(`data: ${JSON.stringify(event)}\n\n`);
+            }
+          }
+        } catch (err) {
+          if (!upstreamAbort.signal.aborted) throw err;
+        }
+        return res.end();
+      }
+
+      if (req.method === "GET") return serveStatic(req, res);
+      json(res, 404, { error: "not found" });
+    } catch (err) {
+      if (!res.headersSent) json(res, 500, { error: String(err.message || err) });
+      else res.end();
     }
+  };
+}
 
-    if (req.method === "GET") return serveStatic(req, res);
-    json(res, 404, { error: "not found" });
-  } catch (err) {
-    if (!res.headersSent) json(res, 500, { error: String(err.message || err) });
-    else res.end();
+/**
+ * Create an HTTP server for the operator UI without listening yet.
+ * @param {{ port?: number }} [options]
+ */
+function createUiServer(options = {}) {
+  const port = Number(options.port || DEFAULT_PORT);
+  const server = http.createServer(createRequestHandler(port));
+  return { server, port };
+}
+
+/**
+ * Start the operator UI on loopback. Reuses an already-running instance.
+ * @param {{ port?: number }} [options]
+ * @returns {Promise<{ server: import("http").Server, port: number, url: string }>}
+ */
+function startUiServer(options = {}) {
+  const wantedPort = Number(options.port || DEFAULT_PORT);
+  if (active) {
+    if (active.port !== wantedPort) {
+      return Promise.reject(new Error(`UI server already running on port ${active.port}`));
+    }
+    return Promise.resolve(active);
   }
-});
 
-if (require.main === module) {
-  server.listen(PORT, "127.0.0.1", () => {
-    console.log(`Remote Typist UI  →  http://127.0.0.1:${PORT}`);
-    console.log(`Open that URL to start, pause, resume, cancel, and change speed.`);
+  const { server, port } = createUiServer({ port: wantedPort });
+  return new Promise((resolve, reject) => {
+    const onError = (err) => {
+      server.off("listening", onListening);
+      reject(err);
+    };
+    const onListening = () => {
+      server.off("error", onError);
+      const url = `http://127.0.0.1:${port}`;
+      active = { server, port, url };
+      resolve(active);
+    };
+    server.once("error", onError);
+    server.once("listening", onListening);
+    server.listen(port, "127.0.0.1");
   });
 }
 
-module.exports = { server, PORT };
+/**
+ * Stop the operator UI started via startUiServer().
+ * @returns {Promise<void>}
+ */
+function stopUiServer() {
+  if (!active) return Promise.resolve();
+  const { server } = active;
+  active = null;
+  return new Promise((resolve, reject) => {
+    server.close((err) => (err ? reject(err) : resolve()));
+  });
+}
+
+function getUiServerState() {
+  return active;
+}
+
+if (require.main === module) {
+  startUiServer()
+    .then(({ url }) => {
+      console.log(`Remote Typist UI  →  ${url}`);
+      console.log(`Open that URL to start, pause, resume, cancel, and change speed.`);
+    })
+    .catch((err) => {
+      console.error(err);
+      process.exit(1);
+    });
+}
+
+module.exports = {
+  createUiServer,
+  startUiServer,
+  stopUiServer,
+  getUiServerState,
+  DEFAULT_PORT,
+  // Backward-compatible aliases for older callers/tests.
+  get server() {
+    return active ? active.server : null;
+  },
+  get PORT() {
+    return active ? active.port : DEFAULT_PORT;
+  },
+};

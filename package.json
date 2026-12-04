@@ -1,0 +1,22 @@
+{
+  "name": "remote-typist",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Black Rabbit / Remote Typist — two-machine coding agent (operator + friend runtimes)",
+  "workspaces": [
+    "packages/*",
+    "local-sender",
+    "local-sender/desktop",
+    "runtimes/*"
+  ],
+  "scripts": {
+    "test": "npm run test --workspace=@remote-typist/core && npm run test --workspace=@remote-typist/code-generator && npm run test --workspace=remote-typist-sender && npm run test --workspace=remote-typist",
+    "test:core": "npm run test --workspace=@remote-typist/core",
+    "test:codegen": "npm run test --workspace=@remote-typist/code-generator",
+    "test:sender": "npm run test --workspace=remote-typist-sender",
+    "test:extension": "npm run test --workspace=remote-typist",
+    "ui": "npm run ui --workspace=remote-typist-sender",
+    "desktop": "npm run start --workspace=@remote-typist/desktop",
+    "mock": "npm run mock --workspace=remote-typist-sender"
+  }
+}

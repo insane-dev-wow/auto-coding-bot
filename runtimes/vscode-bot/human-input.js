@@ -12,7 +12,8 @@
  *     sudo apt-get install -y xdotool
  *
  * If no supported backend is available, the extension continues with VS Code
- * API edits only and emits human.input.unavailable.
+ * API edits only and emits human.input.unavailable. Wayland and a missing
+ * xdotool are reported as not a human-hand session; editing still continues.
  */
 
 const { spawn, execFile } = require("child_process");
@@ -78,6 +79,12 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
   elseif ($op -eq 'CLICK') {
     [RTNativeInput]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
     Start-Sleep -Milliseconds (25 + (Get-Random -Minimum 5 -Maximum 55))
+    [RTNativeInput]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+  }
+  elseif ($op -eq 'DOWN') {
+    [RTNativeInput]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+  }
+  elseif ($op -eq 'UP') {
     [RTNativeInput]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
   }
   elseif ($op -eq 'RCLICK') {
@@ -222,10 +229,38 @@ function planPath(from, to, options = {}) {
   return points;
 }
 
+/**
+ * While scrolling, a human hand rarely holds the pointer perfectly still.
+ * For each wheel tick, return a small { x, y } offset from the current
+ * position (often 0,0). Callers apply the offset before that tick.
+ *
+ * Options: rng, chance (0–1, default ~0.42), radiusX / radiusY (px span).
+ */
+function planScrollDrifts(tickCount, options = {}) {
+  const n = Math.max(0, Math.floor(Number(tickCount) || 0));
+  const rng = options.rng || Math.random;
+  const chance = options.chance == null ? 0.42 : Number(options.chance);
+  const radiusX = options.radiusX == null ? 8 : Number(options.radiusX);
+  const radiusY = options.radiusY == null ? 6 : Number(options.radiusY);
+  const drifts = [];
+  for (let i = 0; i < n; i++) {
+    if (rng() < chance) {
+      drifts.push({
+        x: Math.round((rng() - 0.5) * 2 * radiusX),
+        y: Math.round((rng() - 0.5) * 2 * radiusY),
+      });
+    } else {
+      drifts.push({ x: 0, y: 0 });
+    }
+  }
+  return drifts;
+}
+
 class HumanInput {
   constructor() {
     this.enabled = false;
     this.backend = null; // "windows" or "linux"
+    this.unavailable = null; // { humanHand: false, reason, note } when start() fails
     this.proc = null;
     this.buffer = "";
     this.pending = [];
@@ -298,6 +333,7 @@ class HumanInput {
       return true;
     } catch (_) {
       this.enabled = false;
+      this.unavailable = describeInputUnavailable("win32", process.env);
       // Do not leave a helper that never answered running in the background.
       if (this.proc) {
         try { this.proc.kill(); } catch (_) { /* already gone */ }
@@ -307,6 +343,13 @@ class HumanInput {
   }
 
   async #startLinux() {
+    const session = describeInputUnavailable("linux", process.env);
+    if (session.reason === "wayland") {
+      this.enabled = false;
+      this.backend = null;
+      this.unavailable = session;
+      return false;
+    }
     try {
       await execFileAsync("sh", ["-c", "command -v xdotool"]);
       const lines = await this.x("getmouselocation", "--shell");
@@ -318,6 +361,7 @@ class HumanInput {
     } catch (_) {
       this.enabled = false;
       this.backend = null;
+      this.unavailable = describeInputUnavailable("linux", process.env);
       return false;
     }
   }
@@ -416,6 +460,42 @@ class HumanInput {
     await this.request("CLICK");
   }
 
+  /** Press the left button and leave it down (for drag-select). */
+  async mouseDown() {
+    if (!this.enabled) return;
+    if (this.backend === "linux") {
+      await this.x("mousedown", "1");
+      return;
+    }
+    await this.request("DOWN");
+  }
+
+  /** Release the left button. */
+  async mouseUp() {
+    if (!this.enabled) return;
+    if (this.backend === "linux") {
+      await this.x("mouseup", "1");
+      return;
+    }
+    await this.request("UP");
+  }
+
+  /**
+   * Press-and-drag from the current position to (x, y), then release.
+   * Uses a slower curved path than a normal hover move so the selection
+   * looks like a person sweeping across lines.
+   */
+  async dragTo(x, y, options = {}) {
+    if (!this.enabled) return;
+    await this.mouseDown();
+    await sleep(options.holdMs != null ? options.holdMs : 45 + Math.round(Math.random() * 55));
+    await this.moveTo(x, y, {
+      speed: options.speed != null ? options.speed : 0.55,
+    });
+    await sleep(options.releaseMs != null ? options.releaseMs : 40 + Math.round(Math.random() * 70));
+    await this.mouseUp();
+  }
+
   async clickRight() {
     if (!this.enabled) return;
     if (this.backend === "linux") {
@@ -425,9 +505,22 @@ class HumanInput {
     await this.request("RCLICK");
   }
 
-  /** Press a key. Linux: xdotool key name (Return, Escape). Windows: SendKeys ({ENTER}, {ESC}). */
+  /**
+   * Press a key. Linux: xdotool key name (Return, Left, ctrl+s).
+   * Windows: SendKeys ({ENTER}, {LEFT}, ^s).
+   */
   async key(name) {
     if (!this.enabled) return;
+    const chord = {
+      "ctrl+c": { linux: "ctrl+c", windows: "^c" },
+      "ctrl+s": { linux: "ctrl+s", windows: "^s" },
+      "ctrl+z": { linux: "ctrl+z", windows: "^z" },
+    }[name];
+    if (chord) {
+      if (this.backend === "linux") await this.x("key", chord.linux);
+      else await this.request(`KEY ${chord.windows}`);
+      return;
+    }
     if (this.backend === "linux") {
       await this.x("key", String(name));
       return;
@@ -437,6 +530,12 @@ class HumanInput {
       Enter: "{ENTER}",
       Escape: "{ESC}",
       Esc: "{ESC}",
+      Left: "{LEFT}",
+      Right: "{RIGHT}",
+      Up: "{UP}",
+      Down: "{DOWN}",
+      BackSpace: "{BACKSPACE}",
+      Tab: "{TAB}",
     };
     await this.request(`KEY ${map[name] || name}`);
   }
@@ -488,19 +587,39 @@ class HumanInput {
   async scroll(clicks, options = {}) {
     if (!this.enabled) return;
     const count = Math.max(1, Math.min(20, Math.abs(Math.round(clicks))));
+    // Occasional micro-shifts so the cursor is not glued in place during the wheel.
+    const drifts = options.drifts || planScrollDrifts(count, options);
+    const tickDelay = () => options.delay || 45 + Math.round(Math.random() * 70);
 
     if (this.backend === "linux") {
-      // X11: button 4 = wheel up, button 5 = wheel down.
+      // X11: button 4 = wheel up, button 5 = wheel down. One click per tick so
+      // we can nudge the pointer between notches.
       const button = clicks >= 0 ? "5" : "4";
-      const delay = options.delay || 45 + Math.round(Math.random() * 70);
-      await this.x("click", "--repeat", String(count), "--delay", String(delay), button);
+      for (let i = 0; i < count; i++) {
+        const drift = drifts[i] || { x: 0, y: 0 };
+        if (drift.x || drift.y) {
+          const nx = Math.round(this.lastPos.x + drift.x);
+          const ny = Math.round(this.lastPos.y + drift.y);
+          await this.x("mousemove", String(nx), String(ny));
+          this.lastPos = { x: nx, y: ny };
+        }
+        await this.x("click", button);
+        await sleep(tickDelay());
+      }
       return;
     }
 
     const direction = clicks >= 0 ? 120 : -120;
     for (let i = 0; i < count; i++) {
+      const drift = drifts[i] || { x: 0, y: 0 };
+      if (drift.x || drift.y) {
+        const nx = Math.round(this.lastPos.x + drift.x);
+        const ny = Math.round(this.lastPos.y + drift.y);
+        await this.request(`MOVE ${nx} ${ny} 2 4`);
+        this.lastPos = { x: nx, y: ny };
+      }
       await this.request(`SCROLL ${direction}`);
-      await sleep(options.delay || 45 + Math.round(Math.random() * 70));
+      await sleep(tickDelay());
     }
   }
 
@@ -579,5 +698,37 @@ class HumanInput {
   }
 }
 
+/**
+ * Why OS mouse and keys cannot be driven. humanHand is always false: the
+ * session keeps editing, but it must not pretend a hand is on the machine.
+ * Wayland is detected from the session type or WAYLAND_DISPLAY.
+ */
+function describeInputUnavailable(platform, env) {
+  const source = env || process.env;
+  const session = String(source.XDG_SESSION_TYPE || "").toLowerCase();
+  const wayland = platform === "linux" && (session === "wayland" || Boolean(source.WAYLAND_DISPLAY));
+  if (wayland) {
+    return {
+      humanHand: false,
+      reason: "wayland",
+      note: "Wayland does not let this program move the OS cursor or type OS keys. Editing continues through the VS Code API.",
+    };
+  }
+  if (platform === "linux") {
+    return {
+      humanHand: false,
+      reason: "no-xdotool",
+      note: "xdotool is not available. Editing continues through the VS Code API.",
+    };
+  }
+  return {
+    humanHand: false,
+    reason: "no-backend",
+    note: "No OS mouse backend is available. Editing continues through the VS Code API.",
+  };
+}
+
 module.exports = HumanInput;
 module.exports.planPath = planPath;
+module.exports.planScrollDrifts = planScrollDrifts;
+module.exports.describeInputUnavailable = describeInputUnavailable;

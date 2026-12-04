@@ -6,6 +6,9 @@
 > The friend PC's status bar shows a robot icon marking this, and the friend is aware the
 > process is automated.
 
+Architecture and module docs: **[docs/](docs/README.md)** (protocol, operator web/Electron, runtimes).  
+Agent rules: **[AGENT.md](AGENT.md)**.
+
 Your computer sends **only the problem and related context**.
 Everything else runs in **VS Code on a friend's machine** (Linux Debian with an X11 session):
 
@@ -38,7 +41,7 @@ Every step streams back to your computer as live events.
 | VS Code 1.90+ | Extension host includes Node 18+ (`fetch`) |
 | Linux Debian + `xdotool` | Real cursor move/click/wheel. Install with `sudo apt-get install -y xdotool`; X11 session required |
 | Windows (optional) | `user32.dll` backend is selected automatically |
-| `remote-extension` folder | Install as a VS Code extension |
+| `runtimes/vscode-bot` folder | Install as a VS Code extension (Black Rabbit) |
 | LLM API key | OpenAI-compatible or OpenCode Console key. **Stored only on the friend PC** |
 | Checked-out repository | Example: `/home/friend/Applications` or `C:\work\demo` |
 | Build/test tools | Whatever the target language needs: `npm`, `dotnet`, JDK + `mvn`/`gradle`, `cmake`, `pytest`, `cargo`, `go`, etc. (section 4-3) |
@@ -57,7 +60,7 @@ Every step streams back to your computer as live events.
 
 ### 2-1. Install the extension
 
-Copy the `remote-extension` folder here, then restart VS Code.
+Copy the `runtimes/vscode-bot` folder here (or use `scripts/deploy-to-friend.ps1`), then restart VS Code.
 
 ```text
 %USERPROFILE%\.vscode\extensions\remote-typist\
@@ -77,7 +80,16 @@ Command Palette → **Remote Typist: Set LLM API Key**
 
 The key is stored in VS Code `SecretStorage` and is never sent to your computer.
 
-**Default (NVIDIA NIM free Nemotron from build.nvidia.com):**
+**Default (Anthropic Claude):**
+
+```jsonc
+"remoteTypist.baseUrl": "https://api.anthropic.com/v1",
+"remoteTypist.model": "claude-opus-5-5"
+```
+
+This uses Anthropic's OpenAI-compatible endpoint. For that host the extension leaves out `temperature` and `response_format` (current Claude models reject both there) and allows a larger reply, since thinking counts toward the token limit. Other Claude model ids such as `claude-sonnet-5-5` or `claude-haiku-5-5` work the same way. Store the key (from platform.claude.com, starts with `sk-ant-`) with **Remote Typist: Set LLM API Key**. A key is only valid at the provider that issued it: an Anthropic key sent to the NVIDIA URL fails with `401 ... Invalid JWT serialization`.
+
+To use NVIDIA NIM free Nemotron from build.nvidia.com instead:
 
 ```jsonc
 "remoteTypist.baseUrl": "https://integrate.api.nvidia.com/v1",
@@ -94,15 +106,6 @@ To use OpenCode Console instead:
 "remoteTypist.baseUrl": "https://opencode.ai/inference/openai/v1",
 "remoteTypist.model": "anthropic/claude-sonnet-5-5"
 ```
-
-**Anthropic (Claude) API key:**
-
-```jsonc
-"remoteTypist.baseUrl": "https://api.anthropic.com/v1",
-"remoteTypist.model": "claude-opus-5-5"
-```
-
-This uses Anthropic's OpenAI-compatible endpoint. For that host the extension leaves out `temperature` and `response_format` (current Claude models reject both there) and allows a larger reply, since thinking counts toward the token limit. Other Claude model ids such as `claude-sonnet-5-5` or `claude-haiku-5-5` work the same way. Store the key (from platform.claude.com, starts with `sk-ant-`) with **Remote Typist: Set LLM API Key**. A key is only valid at the provider that issued it: an Anthropic key sent to the NVIDIA URL fails with `401 ... Invalid JWT serialization`.
 
 To check a provider, key and model without the friend PC, run `scripts/llm-check.js` on any machine with Node. It sends the extension's real planning request with a small sample task and prints the finish reason, token usage and whether the reply is a valid plan. The key is read from the `REMOTE_TYPIST_LLM_KEY` environment variable and never printed:
 
@@ -177,22 +180,32 @@ Put both machines on the same Tailscale network, set `remoteTypist.host` to `0.0
 
 ### Option 0. Control UI (recommended)
 
+Web (browser):
+
 ```powershell
-node .\local-sender\ui-server.js
+npm run ui
+# or: node .\local-sender\ui-server.js
 ```
 
-Open **http://127.0.0.1:8790** — set friend server + token, edit the **Problem** box anytime, then **Start / Pause / Resume / Cancel**.
+Windows app (Electron; same UI server):
+
+```powershell
+npm run desktop
+```
+
+Open **http://127.0.0.1:8790** (or use the desktop window) — set friend server + token, edit the **Problem** box anytime, then **Start / Pause / Resume / Cancel**. See [docs/operator.md](docs/operator.md).
 
 - **Prompt** — one box for the problem / requirement changes. **Start** begins; **Send now** (or `Ctrl+Enter`) immediately steers the friend PC.
 - **Typing speed** — a slider (ms per key) and a characters-per-keystroke box. They set the speed of the next job and, while a job runs, change the friend PC's speed from its next keystroke.
 - **Pause / Resume** — stop at the next safe point and continue from the same place.
 - **Ask** — put a question about the project in the Prompt box and click Ask. Nothing in the code changes. The answer comes back as narration, and the friend PC opens the file it refers to and highlights the lines (up to three places). It works while a job runs and after it has finished; during a job the highlights are shown at the next pause between edits, because the job is using the editor. Use **Send now** instead when the requirement itself changes — after a requirement change the affected existing code is highlighted before it is edited.
-- **Scripted steps** — two checkboxes, both on by default: *Scripted first failure* (`requireFailThenPass`: the first build/test run fails once, then the fix passes) and *Scripted typo* (`forceTypoOnce`). They are read when a job starts, so they are locked while one runs and apply to the next job. With the first one off, the job finishes on its first passing run and the "leave a bug" instructions are not sent to the model.
+- **Scripted steps** — two checkboxes, both on by default: *Scripted first failure* (`requireFailThenPass`: the first build/test run fails once, then the fix passes) and *Typing slips* (`forceTypoOnce`: about 5–6 neighbouring-key misses per 10 lines, each corrected at once, plus about 1 per 10 lines left until the read-back before build). They are read when a job starts, so they are locked while one runs and apply to the next job. With the first one off, the job finishes on its first passing run and the "leave a bug" instructions are not sent to the model.
 - No Advanced panel: the friend PC creates files and auto-detects setup/build/test from the repo (see section 4-3 for languages).
-- Live narration shows **EN** and **FR** side by side, and displays only the **previous and current** step (not the whole scrolling history).
+- Live narration shows **EN** and **FR** side by side, and displays only the **previous and current** step (not the whole scrolling history). Each card has **Copy**; the panel header Copy copies the current narration.
 - The narration is one continuous account, in the order the work happens: read the project → the approach and why → each file and the decision behind it → the frame, then the bodies → reading the code back → build → tests → what the result means. Mechanics (cursor moves, clicks, keystroke counts, saves) are not narrated.
-- The narration advances once every **5–10 seconds**, so each update can be read. Updates that explain something (the plan and its reasoning, the section being written, a result, a failure) are shown in order; minor ones (cursor moves, typing progress) only fill a silence. State and buttons still react immediately. In a burst of activity the oldest non-critical update is dropped rather than letting the feed fall behind the friend PC.
-- The control UI header is an **icon only** (no product-name text). The page title and the icon's accessible label are "Black Rabbit".
+- Live narration follows the work as it happens: reading the project, the decision before any edit, each file and why, the frame then the bodies, a replaced range, the read-back, setup, build, and tests. Cursor noise and per-keystroke counts stay off the feed. The friend PC does not wait for the narration to be read.
+- **Solution** panel — when a job succeeds, the friend PC emits a `solution` event with the precise file contents. Browse by file tab and use **Copy solution**.
+- The control UI is a **minimal white-and-blue** layout with the **Black Rabbit** brand as the page hero.
 
 Live steer API (immediate control):
 
@@ -248,10 +261,9 @@ Environment setup:
 Missing build tools (compiler, `mvn`, `cmake`, `pytest`, …):
 
 - When a setup, build or test command fails, the friend PC reads the output for "tool is missing" messages — the shell's `mvn: not found`, CMake's `No CMAKE_CXX_COMPILER could be found`, `JAVA_HOME is not set`, `No module named pytest`, and similar.
-- Each missing tool is looked up in a fixed table of Debian packages (`remote-extension/toolchains.js`) and installed with `sudo -n apt-get install -y …`, then dependency setup and the failed command run again. Each tool is attempted once per job.
-- `sudo -n` never prompts. If sudo needs a password, the install stops and a `tools.install.blocked` event shows the exact command for the PC's owner to run in a terminal. The extension never sees or types a password. To let installs run unattended, the owner can choose to allow passwordless `apt-get` for their user in sudoers — that is their decision to make on their machine.
+- Each missing tool is installed, then dependency setup and the failed command run again. Debian packages use `sudo -n apt-get install -y …`. Tools Debian does not ship (.NET, Swift, Dart, Flutter, Zig, Crystal, Julia, Deno, Bun, sbt, uv) are installed with that project's own non-interactive installer and linked into `/usr/local/bin`. Each tool is attempted once per job. A name with no known installer is reported, not guessed.
+- `sudo -n` is used only when no sudo password is stored, so a missing password fails instead of prompting. When a password is stored with **Remote Typist: Set Sudo Password**, it stays in VS Code Secret Storage on the friend PC. A visible terminal gets one hidden `sudo -v` so later commands are plain `sudo`. The password is never typed, never written into that terminal, never put in events, and never put in the repository. A rejected password is reported once, without echoing it.
 - Python on Debian refuses system-wide `pip install` (`externally-managed-environment`). In that case a project `.venv` is created, and from then on setup and tests use `.venv/bin/python`.
-- Tools Debian does not package (.NET SDK, Swift, Dart/Flutter, Zig, Julia, Deno, Bun, sbt, …) are not installed automatically; a `tools.missing` event names them with a hint.
 - Turn the whole behaviour off on the friend PC with `"remoteTypist.autoInstallTools": false`.
 
 ### Option B. Problem file + context directory
@@ -315,7 +327,8 @@ node --test .\local-sender\test\sender.test.js
 ```
 
 ```powershell
-node --test .\remote-extension\test\toolchains.test.js .\remote-extension\test\extension.test.js .\remote-extension\test\typing-rhythm.test.js .\remote-extension\test\mouse-path.test.js .\remote-extension\test\typing-plan.test.js .\remote-extension\test\editor-typing.test.js
+npm run test:extension
+# or: node --test .\runtimes\vscode-bot\test\*.test.js
 ```
 
 Expected: 7 sender tests and 99 extension tests pass; the mock scenario ends with `job.done status=success` and exit code `0`.
@@ -334,7 +347,7 @@ Pause holds at the next safe point (between keystrokes, steps, seed files and co
 
 ## 4-2. Real mouse cursor, scroll, and irregular typing
 
-`remote-extension/human-input.js` drives the **real OS cursor** on the friend PC — not a fake on-screen cursor. The backend is chosen by OS.
+`runtimes/vscode-bot/human-input.js` drives the **real OS cursor** on the friend PC — not a fake on-screen cursor. The backend is chosen by OS.
 
 | OS | Backend | Features |
 |---|---|---|
@@ -372,7 +385,7 @@ Cursor movement (`planPath`):
 - the start point is read from the OS each time, so a cursor moved by hand is picked up correctly
 - `remoteTypist.mouse.speed` scales it (1 = default, 2 = twice as fast)
 
-Writing order (`remote-extension/typing-plan.js`) — a block of 10 lines or more is not typed top to bottom:
+Writing order (`runtimes/vscode-bot/typing-plan.js`) — a block of 10 lines or more is not typed top to bottom:
 
 - first the frame: imports, declarations, the signatures of functions and classes and their closing lines, with the bodies still empty
 - then each body is filled in under its signature; a large body (a class) gets the same treatment one level down, member signatures first
@@ -381,7 +394,7 @@ Writing order (`remote-extension/typing-plan.js`) — a block of 10 lines or mor
 - while typing, what the editor adds by itself is taken into account: auto-indentation that already matches is not typed twice, and an auto-inserted closing brace is stepped over rather than duplicated
 - the final text is always exactly what was planned, whatever the order
 
-Typing rhythm (`remote-extension/typing-rhythm.js`) — the time between two keys depends on both keys:
+Typing rhythm (`runtimes/vscode-bot/typing-rhythm.js`) — the time between two keys depends on both keys:
 
 - alternating hands is quick, the same finger on two keys is slow, frequent letter pairs are quick
 - capitals and shifted symbols cost more (Shift), digits and punctuation slightly more
@@ -417,7 +430,7 @@ If the VS Code window layout differs, adjust `editorOffsetX/Y` and `terminalRati
 
 ## 4-3. Supported languages
 
-When a job does not name its own `setup` / `build` / `test`, the friend PC inspects the repo (`remote-extension/toolchains.js`) and picks commands from the manifest it finds. The toolchain itself (JDK, .NET SDK, Go, a C++ compiler, …) must already be installed on the friend PC.
+When a job does not name its own `setup` / `build` / `test`, the friend PC inspects the repo (`runtimes/vscode-bot/toolchains.js`) and picks commands from the manifest it finds. The toolchain itself (JDK, .NET SDK, Go, a C++ compiler, …) must already be installed on the friend PC.
 
 | Language | Detected from | Setup | Build | Test |
 |---|---|---|---|---|
@@ -508,8 +521,8 @@ Do not use this to make an interviewer, employer, client, or monitoring software
 | `chunkChars` | extension settings / job.options / **live** (`/options`, UI box) | 1 = one char at a time; larger ≈ paste-like |
 | `humanize` | extension settings / job.options | Backspace / retype / pauses |
 | `maxRounds` | job.options | Max fix rounds |
-| `baseUrl` | extension settings (job.options only with `allowJobBaseUrl`) | OpenAI-compatible API base. NVIDIA NIM: `https://integrate.api.nvidia.com/v1` |
-| `model` | extension settings / job.options | Model id (NVIDIA free: `nvidia/nemotron-3.5-lightning-30b-a3b`) |
+| `baseUrl` | extension settings (job.options only with `allowJobBaseUrl`) | OpenAI-compatible API base. Default: `https://api.anthropic.com/v1` |
+| `model` | extension settings / job.options | Model id. Default: `claude-opus-5-5` |
 | `repo` | job | Absolute path on the friend PC. Empty → workspace / `repoRoot` |
 
 ---

@@ -30,9 +30,27 @@ function narratePair(event) {
       };
     }
     case "demo.notice":
+      if (event.typos && event.failFirst) {
+        return {
+          en: `I'll type this by hand. Most slips I'll catch as I make them, a few I'll leave until I read the file back, and I won't accept the first green run — the first check should miss, then the correction should hold.`,
+          fr: `Je tape ceci à la main. La plupart des fautes, je les reprends en les faisant ; quelques-unes attendent la relecture, et je n'accepte pas le premier passage vert — le premier contrôle doit échouer, puis la correction doit tenir.`,
+        };
+      }
+      if (event.typos) {
+        return {
+          en: `I'll type this by hand and correct my own slips before I trust a build.`,
+          fr: `Je tape ceci à la main et je corrige mes propres fautes avant de faire confiance à un build.`,
+        };
+      }
+      if (event.failFirst) {
+        return {
+          en: `I won't call this done on the first green run. The first check should miss, and the next pass should hold.`,
+          fr: `Je ne dirai pas que c'est fini au premier passage vert. Le premier contrôle doit échouer, et le suivant doit tenir.`,
+        };
+      }
       return {
-        en: `Notice: this is a consented automated demo. No human is typing; the typo and the first failed check are scripted.`,
-        fr: `Note : c'est une démo automatisée consentie. Aucun humain ne tape ; la faute et le premier échec sont scénarisés.`,
+        en: `No scripted miss on this one. I'll write it, run it, and stop when the build and the tests agree.`,
+        fr: `Pas d'échec scénarisé cette fois. J'écris, j'exécute, et je m'arrête quand le build et les tests sont d'accord.`,
       };
     case "human.input.ready":
       return {
@@ -41,8 +59,13 @@ function narratePair(event) {
       };
     case "human.input.unavailable":
       return {
-        en: `I don't have an OS mouse backend here, so I'll keep editing through the VS Code API and stay focused on the code. ${event.note || ""}`.trim(),
-        fr: `Je n'ai pas de backend souris OS ici, donc je continue via l'API VS Code et je reste concentré sur le code. ${event.note || ""}`.trim(),
+        en: `This session is not in human-hand mode. ${event.note || "I don't have an OS mouse backend here, so I'll keep editing through the VS Code API."}`.trim(),
+        fr: `Cette session n'est pas en mode main humaine. ${event.note || "Je n'ai pas de backend souris OS ici, donc je continue via l'API VS Code."}`.trim(),
+      };
+    case "diagnostic.look":
+      return {
+        en: `There's a red underline on line ${event.line || "?"} of ${event.path || "this file"}${event.message ? `: ${event.message}` : ""}. I'm moving there before I change it.`,
+        fr: `Il y a un soulignement rouge à la ligne ${event.line || "?"} de ${event.path || "ce fichier"}${event.message ? ` : ${event.message}` : ""}. Je m'y place avant de modifier.`,
       };
     case "setup.start":
       return {
@@ -129,8 +152,8 @@ function narratePair(event) {
       };
     case "folder.create.done":
       return {
-        en: `\`${event.path}\` is there. Now the next level down.`,
-        fr: `\`${event.path}\` est en place. Je passe au niveau suivant.`,
+        en: `The folder \`${event.path}\` is in the tree now. The file belongs inside it, so the next name I type is relative to this folder.`,
+        fr: `Le dossier \`${event.path}\` est dans l'arborescence. Le fichier doit aller dedans, donc le prochain nom que je tape est relatif à ce dossier.`,
       };
     case "typing.section": {
       const where = event.label ? `\`${event.label}\`` : "";
@@ -147,8 +170,8 @@ function narratePair(event) {
         };
       }
       return {
-        en: `The frame is in place, so now I'm going back into ${where || "the part I left open"} to write its body — ${event.lines} line(s). This is where the actual behaviour goes, so I'm taking the edge cases as I reach them.`,
-        fr: `L'ossature est en place ; je reviens donc dans ${where || "la partie laissée ouverte"} pour écrire son corps — ${event.lines} ligne(s). C'est là que se trouve le vrai comportement, donc je traite les cas limites au fur et à mesure.`,
+        en: `The frame is in place, so now I'm going back into ${where || "the part I left open"} to write its body. This is where the actual behaviour goes, so I'm taking the edge cases as I reach them.`,
+        fr: `L'ossature est en place ; je reviens donc dans ${where || "la partie laissée ouverte"} pour écrire son corps. C'est là que se trouve le vrai comportement, donc je traite les cas limites au fur et à mesure.`,
       };
     }
     case "file.create.done":
@@ -226,10 +249,30 @@ function narratePair(event) {
               fr: `Je clique dans l'Explorateur pour sélectionner le dossier avant de créer le fichier.`,
             };
       }
+      if (event.reason === "release highlight") {
+        return {
+          en: `I'm clicking once to drop the selection now that I've pointed at those lines.`,
+          fr: `Je clique une fois pour lâcher la sélection maintenant que j'ai montré ces lignes.`,
+        };
+      }
       return {
         en: `I'm clicking the editor to take focus before I select or type anything.`,
         fr: `Je clique sur l'éditeur pour prendre le focus avant de sélectionner ou de taper.`,
       };
+    case "mouse.drag": {
+      const lines =
+        event.startLine === event.endLine
+          ? `line ${event.startLine}`
+          : `lines ${event.startLine} to ${event.endLine}`;
+      const lignes =
+        event.startLine === event.endLine
+          ? `ligne ${event.startLine}`
+          : `lignes ${event.startLine} à ${event.endLine}`;
+      return {
+        en: `I'm holding the left button and dragging across ${lines}${event.path ? ` in ${event.path}` : ""} so you can see exactly what I'm talking about.`,
+        fr: `Je maintiens le bouton gauche et je glisse sur ${lignes}${event.path ? ` dans ${event.path}` : ""} pour que vous voyiez exactement de quoi je parle.`,
+      };
+    }
     case "mouse.idle":
       return {
         en: `Still waiting on that. I'm just shifting the cursor around the ${event.area || "window"} while it runs.`,
@@ -260,10 +303,15 @@ function narratePair(event) {
       };
     }
     case "tools.install.blocked":
-      return {
-        en: `I can't finish that install: sudo wants a password and I don't handle passwords. Someone at this machine needs to run \`${event.command}\` in a terminal, then start the job again.`,
-        fr: `Je ne peux pas terminer cette installation : sudo demande un mot de passe et je ne gère pas les mots de passe. Quelqu'un sur cette machine doit lancer \`${event.command}\` dans un terminal, puis relancer le job.`,
-      };
+      return event.rejected
+        ? {
+            en: `sudo rejected the password stored on this machine. I did not type it into the terminal or the log. Set it again with Remote Typist: Set Sudo Password, then run the job again.`,
+            fr: `sudo a refusé le mot de passe enregistré sur cette machine. Je ne l'ai pas tapé dans le terminal ni dans le journal. Enregistrez-le à nouveau avec Remote Typist: Set Sudo Password, puis relancez le job.`,
+          }
+        : {
+            en: `I can't finish that install: sudo wants a password and none is stored on this machine. Set it with Remote Typist: Set Sudo Password, then run the job again. I never type that password into the terminal.`,
+            fr: `Je ne peux pas terminer cette installation : sudo demande un mot de passe et aucun n'est enregistré sur cette machine. Enregistrez-le avec Remote Typist: Set Sudo Password, puis relancez le job. Je ne tape jamais ce mot de passe dans le terminal.`,
+          };
     case "tools.install.done": {
       const tools = (event.tools || []).join(", ");
       return event.ok
@@ -294,19 +342,29 @@ function narratePair(event) {
       };
     case "typing.delete":
       return {
-        en: `I'm clearing ${event.lines} line(s) in ${event.path} first. Better to delete the stale range visibly than to paste over confusion.`,
-        fr: `J'efface d'abord ${event.lines} ligne(s) dans ${event.path}. Mieux vaut supprimer la zone périmée clairement que de coller par-dessus la confusion.`,
+        en: `I'm clearing the stale range in ${event.path} first. Better to delete it visibly than to paste over confusion.`,
+        fr: `J'efface d'abord la zone périmée dans ${event.path}. Mieux vaut la supprimer clairement que de coller par-dessus la confusion.`,
       };
     case "typing.progress":
       return {
         en: `I'm still typing into ${event.path}. That's another ${event.chars} character(s) in — I'm keeping the rhythm deliberate, not dumping a whole file at once.`,
         fr: `Je continue de taper dans ${event.path}. Encore ${event.chars} caractère(s) — je garde un rythme volontaire, sans déverser tout un fichier d'un coup.`,
       };
-    case "typing.typo":
+    case "typing.syntax":
       return {
-        en: `Hold on — I mistyped in ${event.path}. I hit "${event.wrong}" when I meant "${event.correct}". I'll catch it right here instead of leaving a landmine.`,
-        fr: `Attendez — j'ai fait une faute dans ${event.path}. J'ai tapé « ${event.wrong} » au lieu de « ${event.correct} ». Je corrige tout de suite plutôt que de laisser une mine.`,
+        en: `That will not parse. I wrote "${event.wrong}" where ${event.path} needs "${event.correct}". I'll leave it until I read the file back, then fix it before I build.`,
+        fr: `Ça ne passe pas à la compilation. J'ai écrit « ${event.wrong} » là où ${event.path} attend « ${event.correct} ». Je le laisse jusqu'à la relecture, puis je le corrige avant le build.`,
       };
+    case "typing.typo":
+      return event.deferred
+        ? {
+            en: `I hit "${event.wrong}" instead of "${event.correct}" in ${event.path}. I'll leave that one and catch it when I read the file back before the build.`,
+            fr: `J'ai tapé « ${event.wrong} » au lieu de « ${event.correct} » dans ${event.path}. Je le laisse pour l'instant et je le corrigerai en relisant le fichier avant le build.`,
+          }
+        : {
+            en: `Hold on — I mistyped in ${event.path}. I hit "${event.wrong}" when I meant "${event.correct}". I'll catch it right here instead of leaving a landmine.`,
+            fr: `Attendez — j'ai fait une faute dans ${event.path}. J'ai tapé « ${event.wrong} » au lieu de « ${event.correct} ». Je corrige tout de suite plutôt que de laisser une mine.`,
+          };
     case "typing.typo.fixed":
       return {
         en: `Fixed. "${event.correct}" is in place in ${event.path}. Continuing from where I left off.`,
@@ -402,6 +460,31 @@ function narratePair(event) {
         en: `Cancel came in. I'll stop at the next safe point rather than ripping the buffer halfway through a keystroke.`,
         fr: `Annulation reçue. Je m'arrête au prochain point sûr plutôt que de déchirer le buffer au milieu d'une frappe.`,
       };
+    case "solution": {
+      const n = Array.isArray(event.files) ? event.files.length : 0;
+      const names = (event.files || []).map((f) => f.path).filter(Boolean).slice(0, 6).join(", ");
+      return {
+        en: `Here is the precise solution for this problem${n ? `, ${n} file(s)` : ""}${names ? `: ${names}` : ""}. I'll type toward it from here. Copy it from the Solution panel whenever you want it.`,
+        fr: `Voici la solution précise de ce problème${n ? `, ${n} fichier(s)` : ""}${names ? ` : ${names}` : ""}. Je vais taper dans ce sens. Vous pouvez la copier depuis le panneau Solution.`,
+      };
+    }
+    case "serve.started": {
+      const which = event.role === "ui" ? "frontend" : "API";
+      const where = event.url ? ` It is listening at ${event.url} on this machine, and it stays up after I leave the keyboard.` : " It stays up after I leave the keyboard.";
+      const ou = event.url ? ` Il écoute sur ${event.url} sur cette machine, et il reste allumé après que j'aie quitté le clavier.` : " Il reste allumé après que j'aie quitté le clavier.";
+      return {
+        en: `The checks are green, so I'm starting the ${which} with \`${event.command}\`.${where}`,
+        fr: `Les contrôles sont verts, donc je lance le ${which === "frontend" ? "frontend" : "serveur"} avec \`${event.command}\`.${ou}`,
+      };
+    }
+    case "serve.failed": {
+      const which = event.role === "ui" ? "frontend" : "API";
+      const note = event.note ? ` ${event.note}` : "";
+      return {
+        en: `I started the ${which} with \`${event.command}\`, but it exited ${event.exitCode} before it was listening.${note}`,
+        fr: `J'ai lancé le ${which === "frontend" ? "frontend" : "serveur"} avec \`${event.command}\`, mais il s'est arrêté avec le code ${event.exitCode} avant d'écouter.${note ? ` ${frameFreeformFr(event.note)}` : ""}`,
+      };
+    }
     case "job.done":
       if (event.status === "success") {
         const s = event.summary || "I'm done here. Build and tests are green, and I'm stepping back from the keyboard.";
@@ -467,10 +550,23 @@ function storyline(event) {
             en: `Pass ${event.round}. I know what failed last time, so this pass is only about that; I'm leaving alone everything that already works.`,
             fr: `Passage ${event.round}. Je sais ce qui a échoué la dernière fois ; ce passage ne concerne que cela, et je ne touche pas à ce qui fonctionne déjà.`,
           };
-    case "file.open":
-      return event.reason
-        ? { en: `Now ${event.path}. ${event.reason}`, fr: `Maintenant ${event.path}. ${frameFreeformFr(event.reason)}` }
-        : { en: `Now ${event.path}.`, fr: `Maintenant ${event.path}.` };
+    case "planning":
+      return Number(event.round) <= 1
+        ? {
+            en: `I've seen what's here. I'm deciding the smallest change that meets the brief, and I won't open a file until that choice is clear.`,
+            fr: `J'ai vu ce qui est là. Je décide du plus petit changement qui répond au brief, et je n'ouvre aucun fichier tant que ce choix n'est pas clair.`,
+          }
+        : {
+            en: `I know what the last run told me. This pass is only the correction, and I'm leaving alone everything that already holds.`,
+            fr: `Je sais ce que la dernière exécution m'a appris. Ce passage n'est que la correction, et je ne touche pas à ce qui tient déjà.`,
+          };
+    case "file.open": {
+      const why = String(event.reason || "").trim();
+      return {
+        en: `I'm opening ${event.path}.${why ? ` ${why}` : ""} I'll make the change in the buffer, so I can see exactly what I'm altering.`,
+        fr: `J'ouvre ${event.path}.${why ? ` La raison : ${why}` : ""} Je fais la modification dans le buffer, pour voir exactement ce que je change.`,
+      };
+    }
     case "setup.start":
       return {
         en: `Before I can trust a build I need the dependencies in place, so I'm installing dependencies first: ${q(event.command)}.`,
@@ -483,13 +579,18 @@ function storyline(event) {
       };
     case "review.fix":
       return {
-        en: `Line ${event.line}: I typed "${event.wrong}" where I meant "${event.right}". Fixing it.`,
-        fr: `Ligne ${event.line} : j'ai tapé « ${event.wrong} » au lieu de « ${event.right} ». Je corrige.`,
+        en: `Line ${event.line} of ${event.path}: I typed "${event.wrong}" where I meant "${event.right}". That's a slip, not a design change, so I'm putting the intended text back before I run anything.`,
+        fr: `Ligne ${event.line} de ${event.path} : j'ai tapé « ${event.wrong} » au lieu de « ${event.right} ». C'est une faute, pas un choix de conception ; je remets le texte voulu avant d'exécuter quoi que ce soit.`,
       };
     case "review.done":
       return {
         en: `${event.path} reads correctly now. Those were ${event.count} typo(s) the build would otherwise have handed back to me one at a time.`,
         fr: `${event.path} se lit correctement maintenant. C'étaient ${event.count} faute(s) de frappe que le build m'aurait renvoyées une par une.`,
+      };
+    case "review.held":
+      return {
+        en: `I'm leaving one punctuation slip in ${event.path}, on line ${event.line}: "${event.wrong}" where the line needs "${event.right}". The first check should fail on that character, and I'll correct it when I see the failure.`,
+        fr: `Je laisse une faute de ponctuation dans ${event.path}, à la ligne ${event.line} : « ${event.wrong} » là où la ligne doit porter « ${event.right} ». La première vérification doit échouer sur ce caractère, et je le corrigerai quand je verrai l'échec.`,
       };
     case "build.start":
       return {
@@ -527,12 +628,25 @@ function storyline(event) {
         fr: `Ce passage n'a pas tenu, je ne construis donc pas dessus. Je prends ce que l'échec m'a appris, je corrige ce point précis, et je relance.`,
       };
     case "typing.typo":
+      return event.deferred
+        ? {
+            en: `I hit "${event.wrong}" where I meant "${event.correct}" in ${event.path}. I'll leave that one in the file and correct it when I read the code back, before anything is compiled.`,
+            fr: `Faute de frappe : j'ai tapé « ${event.wrong} » au lieu de « ${event.correct} » dans ${event.path}. Je le laisse dans le fichier et je le corrige à la relecture, avant toute compilation.`,
+          }
+        : {
+            en: `I hit "${event.wrong}" where I meant "${event.correct}" in ${event.path}. I'm fixing it now, before it becomes a confusing error later.`,
+            fr: `Faute de frappe : j'ai tapé « ${event.wrong} » au lieu de « ${event.correct} » dans ${event.path}. Je corrige tout de suite, avant que cela ne devienne une erreur déroutante.`,
+          };
+    case "typing.syntax":
       return {
-        en: `Typo: I hit "${event.wrong}" where I meant "${event.correct}". I'll fix it now, before it turns into a confusing error later.`,
-        fr: `Faute de frappe : j'ai tapé « ${event.wrong} » au lieu de « ${event.correct} ». Je corrige tout de suite, avant que cela ne devienne une erreur déroutante.`,
+        en: `That will not parse. In ${event.path} I wrote "${event.wrong}" where the code needs "${event.correct}". I'll leave it until the read-back, then fix it before I build.`,
+        fr: `Ça ne passe pas à l'analyse. Dans ${event.path}, j'ai écrit « ${event.wrong} » là où le code attend « ${event.correct} ». Je le laisse jusqu'à la relecture, puis je le corrige avant le build.`,
       };
     case "typing.typo.fixed":
-      return { en: `Corrected. Carrying on from where I was.`, fr: `Corrigé. Je reprends où j'en étais.` };
+      return {
+        en: `"${event.correct}" is what belongs in ${event.path}. Corrected, and I'm carrying on from there.`,
+        fr: `« ${event.correct} » est ce qui doit figurer dans ${event.path}. Corrigé, je reprends où j'en étais.`,
+      };
     case "file.create.retry":
       return {
         en: `That name came out as ${q(event.typedAs || "something else")} instead of ${q(event.name)} — the keyboard was in the wrong case. I've removed it and I'm typing the name again.`,
@@ -557,8 +671,8 @@ function storyline(event) {
             fr: `Voici la partie concernée par la nouvelle exigence : ${event.path}, ${lignes}.${note ? ` ${frameFreeformFr(event.note)}` : ""}`,
           }
         : {
-            en: `Look at ${event.path}, ${lines} — I've highlighted them.${note}`,
-            fr: `Regardez ${event.path}, ${lignes} — je les ai surlignées.${note ? ` ${frameFreeformFr(event.note)}` : ""}`,
+            en: `Look at ${event.path}, ${lines} — I've selected them with the mouse.${note}`,
+            fr: `Regardez ${event.path}, ${lignes} — je les ai sélectionnées à la souris.${note ? ` ${frameFreeformFr(event.note)}` : ""}`,
           };
     }
     case "answer.failed":

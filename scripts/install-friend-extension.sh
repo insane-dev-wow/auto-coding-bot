@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Run ON the friend Linux PC after remote-extension files are in place, or:
-#   scp -r remote-extension friend:~/remote-typist-ext
-#   ssh friend 'bash ~/remote-typist-ext/../scripts/...' 
+# Run ON the friend Linux PC after runtimes/vscode-bot files are staged, or via deploy-to-friend.ps1.
+#   Usage: $0 /path/to/staged-extension
 set -euo pipefail
 
 EXT_SRC="${1:-$HOME/remote-typist-ext}"
@@ -12,7 +11,7 @@ SETTINGS="${HOME}/.config/Code/User/settings.json"
 
 if [[ ! -f "${EXT_SRC}/extension.js" || ! -f "${EXT_SRC}/package.json" || ! -f "${EXT_SRC}/toolchains.js" || ! -f "${EXT_SRC}/typing-rhythm.js" || ! -f "${EXT_SRC}/typing-plan.js" ]]; then
   echo "Missing extension files in: ${EXT_SRC}"
-  echo "Usage: $0 /path/to/remote-extension"
+  echo "Usage: $0 /path/to/runtimes/vscode-bot (or staged deploy tree)"
   exit 1
 fi
 
@@ -23,6 +22,16 @@ cp -f "${EXT_SRC}/human-input.js" "${EXT_DIR}/"
 cp -f "${EXT_SRC}/toolchains.js" "${EXT_DIR}/"
 cp -f "${EXT_SRC}/typing-rhythm.js" "${EXT_DIR}/"
 cp -f "${EXT_SRC}/typing-plan.js" "${EXT_DIR}/"
+
+# Shared code-generator (required by extension.js on the friend PC).
+if [[ -d "${EXT_SRC}/vendor/code-generator" ]]; then
+  mkdir -p "${EXT_DIR}/vendor/code-generator"
+  cp -f "${EXT_SRC}/vendor/code-generator/"* "${EXT_DIR}/vendor/code-generator/"
+  echo "Installed vendored code-generator -> ${EXT_DIR}/vendor/code-generator"
+else
+  echo "WARN: vendor/code-generator missing; extension will only load if @remote-typist/code-generator is resolvable"
+fi
+
 echo "Installed extension -> ${EXT_DIR}"
 
 if command -v apt-get >/dev/null 2>&1; then
@@ -98,5 +107,5 @@ Next:
      belong to that same provider
   5) Status bar should show a robot icon (hover: listening on port 8787)
   6) On your PC: ssh -L 8787:127.0.0.1:8787 USER@FRIEND_HOST
-  7) On your PC: node local-sender/ui-server.js -> http://127.0.0.1:8790
+  7) On your PC: npm run ui  (or npm run desktop) -> http://127.0.0.1:8790
 EOF

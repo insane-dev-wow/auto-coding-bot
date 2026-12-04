@@ -15,4 +15,8 @@ Critical reminders:
 - Env setup via `setup` + `autoSetup` + one recovery reinstall on env-like verify failures.
 - Default solve arc: one typo catch, one run-stage miss, then green success.
 - Prefer UI Live narration at :8790 for real-time speech; chat relay is slower.
+- Operator UI is shared: web (`npm run ui`) and Electron (`npm run desktop`).
+- Shared protocol: `packages/core`. Shared LLM plans: `packages/code-generator` (vscode + chrome).
+- VS Code bot lives in `runtimes/vscode-bot/` (not `remote-extension/`).
+- Keep `docs/` in sync with code: update the matching page when packages, protocol, operator, or runtimes change.
 - Do not remove these behaviors unless the user explicitly asks.

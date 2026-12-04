@@ -8,10 +8,14 @@
  *     the same finger on two different keys is slow, frequent letter pairs
  *     are quick),
  *   - Shift for capitals and symbols, digits and punctuation costing more,
- *   - indentation after a newline arriving quickly (Tab / auto-indent feel),
  *   - log-normal jitter on every interval plus a slow drift in overall pace,
- *   - hesitations before a new word, a longer one before a new line or
- *     block, and an occasional stop to think.
+ *   - a pause of several times the base at a new line, and about as often
+ *     at a word boundary in the middle of a line, plus an occasional stop
+ *     to think.
+ *
+ * No gap is shorter than about 80% of the base delay. Easy pairs and
+ * indentation used to fall to a fraction of the base and land two characters
+ * in one screen update.
  *
  * Every interval scales with the base delay, so the operator's speed control
  * moves the whole rhythm, pauses included.
@@ -121,7 +125,7 @@ class TypingRhythm {
     const fb = fingerOf(b);
     if (fa >= 0 && fb >= 0) {
       if ((fa < 4) !== (fb < 4)) factor *= 0.88; // hands alternate
-      else if (fa === fb) factor *= 1.3; // same finger has to travel
+      else if (fa === fb) factor *= 1.65; // same finger has to travel; stays slower after the 80% floor
     }
     if (COMMON_BIGRAMS.has((a + b).toLowerCase())) factor *= 0.85;
     if (needsShift(b) && !needsShift(a)) factor *= 1.1; // reaching for Shift
@@ -151,12 +155,12 @@ class TypingRhythm {
     this.prev = ch;
 
     if (ch === "\b") {
-      return Math.max(1, Math.round(this.base * this.between(0.5, 0.9)));
+      return this.clampGap(this.base * this.between(0.5, 0.9));
     }
 
-    // Leading whitespace arrives fast and without hesitation.
+    // Leading whitespace has no hesitation. The floor still keeps each space visible.
     if (this.inIndent && hasNext && isIndent(next)) {
-      return Math.max(1, Math.round(this.base * this.between(0.22, 0.4)));
+      return this.clampGap(this.base * this.between(0.22, 0.4));
     }
 
     this.drift = this.drift * 0.94 + this.gauss() * 0.06;
@@ -174,8 +178,9 @@ class TypingRhythm {
         // Settling on what the next line says; longer after a blank line (new block).
         if (blankLineBefore && this.rng() < 0.85) delay += this.base * this.between(8, 20);
         else if (this.rng() < 0.7) delay += this.base * this.between(3, 9);
-      } else if (wordStart && this.rng() < 0.18) {
-        delay += this.base * this.between(1.5, 5);
+      } else if (wordStart && this.rng() < 0.7) {
+        // Same order of pause as a new line, about as often, in the middle of a line.
+        delay += this.base * this.between(3, 9);
       } else if (/[;{}),:]/.test(ch) && (next === " " || next === "\n") && this.rng() < 0.3) {
         delay += this.base * this.between(1, 3);
       }
@@ -184,7 +189,12 @@ class TypingRhythm {
       }
     }
 
-    return Math.max(1, Math.round(delay));
+    return this.clampGap(delay);
+  }
+
+  /** Shortest visible gap: about 80% of the base, so one character lands before the next. */
+  clampGap(delay) {
+    return Math.max(1, Math.round(Math.max(this.base * 0.8, delay)));
   }
 
   /** Whether typing `ch` (after `prev`) lands on a neighbouring key this time. Mid-word letters only. */
@@ -200,4 +210,147 @@ class TypingRhythm {
   }
 }
 
-module.exports = { TypingRhythm, adjacentKey, keyCost, fingerOf, needsShift };
+/**
+ * Choose where this stretch of typing misses a key.
+ *
+ * Immediate slips (caught and backspaced at once): 5 or 6 per 10 lines that
+ * contain a mid-word letter. Deferred slips (left in the file until the
+ * read-back before build/test): about 1 per 10 of those lines.
+ *
+ * `options.budget` carries the fractional remainder across chunks of one job,
+ * so small outline sections still add up to the same rate. `options.defer`
+ * must be true to leave any slip uncorrected.
+ */
+function planTypingSlips(text, options = {}) {
+  const immediate = new Set();
+  const deferred = new Set();
+  if (options.humanize === false) return { immediate, deferred };
+  const rng = options.rng || Math.random;
+  const textStr = String(text == null ? "" : text);
+  const candidates = [];
+  let letterLines = 0;
+  let lineHas = false;
+  for (let i = 1; i < textStr.length; i++) {
+    const ch = textStr[i];
+    if (ch === "\n") {
+      if (lineHas) letterLines++;
+      lineHas = false;
+      continue;
+    }
+    if (!isLetter(ch) || !isLetter(textStr[i - 1])) continue;
+    lineHas = true;
+    if (adjacentKey(ch, rng) !== ch) candidates.push(i);
+  }
+  if (lineHas) letterLines++;
+  if (!candidates.length || !letterLines) return { immediate, deferred };
+
+  const budget = options.budget || { immediate: 0, deferred: 0 };
+  const perLine = rng() < 0.5 ? 0.5 : 0.6; // 5 or 6 per 10 lines
+  budget.immediate += letterLines * perLine;
+  if (options.defer) budget.deferred += letterLines * 0.1;
+  let immediateCount = Math.floor(budget.immediate);
+  let deferredCount = options.defer ? Math.floor(budget.deferred) : 0;
+  budget.immediate -= immediateCount;
+  budget.deferred -= deferredCount;
+  // A block of 10+ lines must not fall short of the floor just because of rounding.
+  if (letterLines >= 10) {
+    const tens = Math.floor(letterLines / 10);
+    immediateCount = Math.max(immediateCount, tens * 5);
+    if (options.defer) deferredCount = Math.max(deferredCount, tens);
+  }
+
+  const pool = candidates.slice();
+  for (let i = pool.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    const swap = pool[i];
+    pool[i] = pool[j];
+    pool[j] = swap;
+  }
+  const used = new Set();
+  const take = (n) => {
+    const out = [];
+    const accept = (minGap) => {
+      for (const index of pool) {
+        if (out.length >= n) return;
+        if (used.has(index)) continue;
+        if (minGap && [...used].some((other) => Math.abs(other - index) < minGap)) continue;
+        used.add(index);
+        out.push(index);
+      }
+    };
+    accept(4);
+    accept(0);
+    return out;
+  };
+  for (const index of take(deferredCount)) deferred.add(index);
+  for (const index of take(immediateCount)) immediate.add(index);
+  return { immediate, deferred };
+}
+
+const SYNTAX_SWAP = { ";": ":", ",": ";" };
+
+/**
+ * One syntax fault per 20 lines: one punctuation mark swapped for another
+ * (`;`→`:`, `,`→`;`). Same length, so the later read-back can select that
+ * character and type the original. Strings and brackets are left alone.
+ * `options.budget.syntax` carries the remainder across chunks. Nothing is
+ * planned unless `options.defer` is set — a fault must be fixed before build.
+ */
+function planSyntaxFaults(text, options = {}) {
+  const planned = new Map();
+  if (options.humanize === false || !options.defer) return planned;
+  const rng = options.rng || Math.random;
+  const textStr = String(text == null ? "" : text);
+  const candidates = [];
+  let quote = null;
+  let escape = false;
+  let lines = 0;
+  for (let i = 0; i < textStr.length; i++) {
+    const ch = textStr[i];
+    if (ch === "\n") lines++;
+    if (quote) {
+      if (escape) {
+        escape = false;
+        continue;
+      }
+      if (ch === "\\") {
+        escape = true;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "\"" || ch === "'" || ch === "`") {
+      quote = ch;
+      continue;
+    }
+    if (SYNTAX_SWAP[ch]) candidates.push({ index: i, right: ch, wrong: SYNTAX_SWAP[ch] });
+  }
+  if (textStr.length && !textStr.endsWith("\n")) lines++;
+  if (!candidates.length || !lines) return planned;
+
+  const budget = options.budget || { syntax: 0 };
+  budget.syntax = (budget.syntax || 0) + lines / 20;
+  let count = Math.floor(budget.syntax);
+  budget.syntax -= count;
+  if (lines >= 20) count = Math.max(count, Math.floor(lines / 20));
+
+  const pool = candidates.slice();
+  for (let i = pool.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    const swap = pool[i];
+    pool[i] = pool[j];
+    pool[j] = swap;
+  }
+  const used = [];
+  for (const item of pool) {
+    if (planned.size >= count) break;
+    if (used.some((index) => Math.abs(index - item.index) < 8)) continue;
+    used.push(item.index);
+    planned.set(item.index, { wrong: item.wrong, right: item.right });
+  }
+  budget.syntax += count - planned.size;
+  return planned;
+}
+
+module.exports = { TypingRhythm, adjacentKey, keyCost, fingerOf, needsShift, planTypingSlips, planSyntaxFaults };

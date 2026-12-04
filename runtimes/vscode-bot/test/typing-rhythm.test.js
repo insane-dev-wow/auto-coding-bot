@@ -1,7 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
-const { TypingRhythm, adjacentKey, keyCost, fingerOf, needsShift } = require("../typing-rhythm.js");
+const { TypingRhythm, adjacentKey, keyCost, fingerOf, needsShift, planTypingSlips, planSyntaxFaults } = require("../typing-rhythm.js");
 
 /** Small deterministic PRNG (mulberry32) so statistical checks are repeatable. */
 function seeded(seed) {
@@ -103,17 +103,23 @@ test("capitals and shifted symbols take longer than plain letters", () => {
   assert.equal(needsShift("5"), false);
 });
 
-test("leading indentation is fast; the start of a line carries a longer pause", () => {
+test("gaps stay near the base; a line start and a word start both pause", () => {
   const text = "x = 1\n        y = 2\n";
-  const samples = { indent: [], lineStart: [], midWord: [] };
+  const samples = { indent: [], lineStart: [], midWord: [], wordStart: [] };
   for (let seed = 1; seed <= 300; seed++) {
     const values = intervals(text, new TypingRhythm(100, true, seeded(seed)));
     samples.indent.push(values[7]); // between two indentation spaces
     samples.lineStart.push(values[13]); // last indentation space → "y"
     samples.midWord.push(values[1]); // " " → "="
+    samples.wordStart.push(values[3]); // " " → "1"
   }
-  assert.ok(mean(samples.indent) < 45, `indent=${mean(samples.indent)}`);
+  // Indent used to average under 45. The floor holds it at about 80% of the base.
+  assert.ok(mean(samples.indent) >= 80, `indent=${mean(samples.indent)}`);
+  assert.ok(mean(samples.indent) < 100, `indent=${mean(samples.indent)}`);
   assert.ok(mean(samples.lineStart) > mean(samples.midWord) * 2, `line=${mean(samples.lineStart)} mid=${mean(samples.midWord)}`);
+  assert.ok(mean(samples.wordStart) > mean(samples.midWord) * 2, `word=${mean(samples.wordStart)} mid=${mean(samples.midWord)}`);
+  const ratio = mean(samples.wordStart) / mean(samples.lineStart);
+  assert.ok(ratio > 0.6 && ratio < 1.6, `word=${mean(samples.wordStart)} line=${mean(samples.lineStart)}`);
 });
 
 test("a new block after a blank line gets the longest pause", () => {
@@ -140,6 +146,78 @@ test("slips happen only mid-word on letters, at a low rate, and never without hu
   }
   const steady = new TypingRhythm(50, false, seeded(9));
   for (let i = 0; i < 2000; i++) assert.equal(steady.shouldSlip("e", "r"), false);
+});
+
+test("ten lines plan 5 or 6 immediate slips and one left for the read-back", () => {
+  const lines = [];
+  for (let i = 0; i < 10; i++) lines.push(`const value${i} = "sample text";`);
+  const text = lines.join("\n");
+  const budget = { immediate: 0, deferred: 0 };
+  const plan = planTypingSlips(text, { rng: seeded(4), humanize: true, defer: true, budget });
+  assert.ok(plan.immediate.size >= 5 && plan.immediate.size <= 6, `immediate=${plan.immediate.size}`);
+  assert.equal(plan.deferred.size, 1);
+  for (const index of plan.immediate) assert.equal(plan.deferred.has(index), false);
+});
+
+test("short chunks share one budget so ten lines still reach the same rate", () => {
+  const budget = { immediate: 0, deferred: 0 };
+  let immediate = 0;
+  let deferred = 0;
+  for (let n = 0; n < 5; n++) {
+    const text = `const chunk${n}Number = "letters here now";\nconst extra${n}Value = "more letters";`;
+    const plan = planTypingSlips(text, { rng: seeded(n + 3), humanize: true, defer: true, budget });
+    immediate += plan.immediate.size;
+    deferred += plan.deferred.size;
+  }
+  assert.ok(immediate >= 5 && immediate <= 8, `immediate=${immediate}`);
+  assert.ok(deferred >= 1 && deferred <= 2, `deferred=${deferred}`);
+});
+
+test("twenty lines plan one syntax fault, forty plan two", () => {
+  const line = "const value = call(left, right);";
+  const twenty = Array.from({ length: 20 }, () => line).join("\n");
+  const forty = Array.from({ length: 40 }, () => line).join("\n");
+  const one = planSyntaxFaults(twenty, { rng: seeded(2), humanize: true, defer: true, budget: { syntax: 0 } });
+  const two = planSyntaxFaults(forty, { rng: seeded(2), humanize: true, defer: true, budget: { syntax: 0 } });
+  assert.equal(one.size, 1);
+  assert.equal(two.size, 2);
+  for (const fault of one.values()) {
+    assert.ok((fault.wrong === ":" && fault.right === ";") || (fault.wrong === ";" && fault.right === ","));
+  }
+});
+
+test("syntax faults add up across short chunks and stay out of strings", () => {
+  const budget = { syntax: 0 };
+  let placed = 0;
+  for (let n = 0; n < 4; n++) {
+    const text = `const piece${n} = call(a, b);\nconst note${n} = "a, b;";`;
+    const plan = planSyntaxFaults(text, { rng: seeded(8 + n), humanize: true, defer: true, budget });
+    placed += plan.size;
+    for (const index of plan.keys()) {
+      assert.ok(index < text.indexOf('"'), "fault landed inside the string");
+    }
+  }
+  assert.equal(placed, 0, "eight lines are not yet twenty");
+  const rest = Array.from({ length: 12 }, (_, n) => `const more${n} = call(a, b);`).join("\n");
+  placed += planSyntaxFaults(rest, { rng: seeded(1), humanize: true, defer: true, budget }).size;
+  assert.equal(placed, 1);
+});
+
+test("syntax faults are not planned when they will not be reviewed", () => {
+  const text = Array.from({ length: 20 }, () => "const value = call(left, right);").join("\n");
+  const plan = planSyntaxFaults(text, { rng: seeded(1), humanize: true, defer: false, budget: { syntax: 0 } });
+  assert.equal(plan.size, 0);
+});
+
+test("planning is off when humanize is off", () => {
+  const plan = planTypingSlips("const value = \"sample text\";\nconst other = \"more\";", {
+    rng: seeded(1),
+    humanize: false,
+    defer: true,
+    budget: { immediate: 0, deferred: 0 },
+  });
+  assert.equal(plan.immediate.size, 0);
+  assert.equal(plan.deferred.size, 0);
 });
 
 test("adjacentKey returns a same-row neighbour and keeps case", () => {

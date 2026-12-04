@@ -11,12 +11,17 @@
   "scripts": {
     "test": "node --test test/toolchains.test.js test/extension.test.js test/typing-rhythm.test.js test/mouse-path.test.js test/typing-plan.test.js test/editor-typing.test.js"
   },
+  "dependencies": {
+    "@remote-typist/code-generator": "0.1.0",
+    "@remote-typist/core": "0.1.0"
+  },
   "activationEvents": [
     "onStartupFinished"
   ],
   "contributes": {
     "commands": [
       { "command": "remoteTypist.setApiKey", "title": "Remote Typist: Set LLM API Key" },
+      { "command": "remoteTypist.setSudoPassword", "title": "Remote Typist: Set Sudo Password" },
       { "command": "remoteTypist.startServer", "title": "Remote Typist: Start Listener" },
       { "command": "remoteTypist.stopServer", "title": "Remote Typist: Stop Listener" },
       { "command": "remoteTypist.showStatus", "title": "Remote Typist: Show Status" }
@@ -51,13 +56,13 @@
         },
         "remoteTypist.baseUrl": {
           "type": "string",
-          "default": "https://integrate.api.nvidia.com/v1",
+          "default": "https://api.anthropic.com/v1",
           "description": "OpenAI-compatible chat completions base URL. NVIDIA NIM (build.nvidia.com): https://integrate.api.nvidia.com/v1 . Anthropic (Claude): https://api.anthropic.com/v1 . Gemini: https://generativelanguage.googleapis.com/v1beta/openai . OpenCode: https://opencode.ai/inference/openai/v1 . The API key must come from the same provider as this URL."
         },
         "remoteTypist.model": {
           "type": "string",
-          "default": "nvidia/nemotron-3.5-lightning-30b-a3b",
-          "description": "Model id used to plan edits. NVIDIA free Nemotron: nvidia/nemotron-3.5-lightning-30b-a3b (or nvidia/nemotron-3.5-bolt-e4b). Anthropic: claude-opus-5-5, claude-sonnet-5-5 or claude-haiku-5-5. Must be a model of the provider in remoteTypist.baseUrl."
+          "default": "claude-opus-5-5",
+          "description": "Model id used to plan edits. Default is Anthropic claude-opus-5-5 at remoteTypist.baseUrl https://api.anthropic.com/v1. Other Claude ids: claude-sonnet-5-5, claude-haiku-5-5. NVIDIA free Nemotron needs its own base URL: nvidia/nemotron-3.5-lightning-30b-a3b. The model must belong to the provider in remoteTypist.baseUrl."
         },
         "remoteTypist.typingDelayMs": {
           "type": "number",
@@ -88,6 +93,11 @@
           "type": "number",
           "default": 220,
           "description": "Editor click Y offset from the VS Code window's top edge."
+        },
+        "remoteTypist.mouse.lineHeightPx": {
+          "type": "number",
+          "default": 22,
+          "description": "Fallback editor line height in pixels when estimating where to drag-select lines for Ask highlights."
         },
         "remoteTypist.explorerFileCreation": {
           "type": "boolean",

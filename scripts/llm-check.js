@@ -29,8 +29,12 @@ Module._load = function load(request, ...rest) {
   }
   return originalLoad.call(this, request, ...rest);
 };
-const { buildChatPayload, chatOnce, extractJson, buildSystemPrompt } =
-  require(path.join(__dirname, "..", "remote-extension", "extension.js"))._test;
+const {
+  buildChatPayload,
+  chatOnce,
+  extractJson,
+  buildSystemPrompt,
+} = require("@remote-typist/code-generator");
 
 function arg(name, fallback) {
   const index = process.argv.indexOf(`--${name}`);

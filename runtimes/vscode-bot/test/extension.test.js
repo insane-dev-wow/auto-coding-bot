@@ -9,6 +9,7 @@ const fs = require("fs");
 const http = require("http");
 const os = require("os");
 const path = require("path");
+const { spawn } = require("child_process");
 const Module = require("module");
 
 /* ---------------- vscode stub ---------------- */
@@ -69,10 +70,19 @@ const vscodeStub = {
     showInformationMessage: () => {},
     showWarningMessage: () => {},
     showErrorMessage: () => {},
-    createTerminal: ({ name, pty }) => {
-      const terminal = { name, output: "", show() {} };
-      pty.onDidWrite((data) => { terminal.output += data; });
-      pty.open();
+    createTerminal: ({ name, pty, cwd }) => {
+      const terminal = {
+        name,
+        cwd,
+        output: "",
+        sent: [],
+        show() {},
+        sendText(text) { this.sent.push(text); },
+      };
+      if (pty) {
+        pty.onDidWrite((data) => { terminal.output += data; });
+        pty.open();
+      }
       terminals.push(terminal);
       return terminal;
     },
@@ -113,8 +123,19 @@ const extension = require("../extension.js");
 const {
   handleRequest, runAndReport, effectiveRoot, TypingRhythm, typeText,
   createFileVisibly, writeInitialFiles, BACKUP_DIR, installMissingTools, buildChatPayload, chatText,
-  buildSystemPrompt,
+  buildSystemPrompt, applySudoPassword, redactSecret, setHumanInputForTest,
 } = extension._test;
+
+/** runAndReport reads the sudo secret; the job harness leaves that promise pending. */
+async function withoutHungSecret(run) {
+  const previous = fakeContext.secrets.get;
+  fakeContext.secrets.get = async () => "";
+  try {
+    return await run();
+  } finally {
+    fakeContext.secrets.get = previous;
+  }
+}
 
 /** Replace global fetch with scripted responses; returns the request bodies it saw. */
 async function withFakeLlm(responses, run) {
@@ -371,7 +392,7 @@ test("a build command runs exactly once, in the repo root, with output mirrored 
   const terminalRef = { value: null };
   const command = `node -e "require('fs').appendFileSync('count.txt','x');console.log('built ok')"`;
 
-  const result = await runAndReport("build", command, root, (event) => events.push(event), terminalRef, null);
+  const result = await withoutHungSecret(() => runAndReport("build", command, root, (event) => events.push(event), terminalRef, null));
 
   assert.equal(result.exitCode, 0);
   assert.match(result.output, /built ok/);
@@ -384,7 +405,7 @@ test("a build command runs exactly once, in the repo root, with output mirrored 
 
   // The same terminal tab is reused, and a failing command reports its exit code.
   const before = terminals.length;
-  const failed = await runAndReport("test", `node -e "process.exit(3)"`, root, () => {}, terminalRef, null);
+  const failed = await withoutHungSecret(() => runAndReport("test", `node -e "process.exit(3)"`, root, () => {}, terminalRef, null));
   assert.equal(failed.exitCode, 3);
   assert.equal(terminals.length, before);
 });
@@ -455,18 +476,18 @@ test("a seed path may not target the backup directory", async () => {
 
 test("a missing build tool is diagnosed, reported once, and respects the off switch", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "rt-tools-"));
-  const failedBuild = { exitCode: 127, output: "sh: 1: zig: not found\n" }; // zig: never auto-installed
+  const failedBuild = { exitCode: 127, output: "sh: 1: totally-unknown-tool: not found\n" };
   const state = { triedTools: new Set() };
   const events = [];
   const bus = (event) => events.push(event);
 
-  // zig is not packaged by Debian, so on every platform this is "tell a person", not "run something".
+  // An unknown name has no installer, so nothing is executed. A known tool is tried once.
   const installed = await installMissingTools([failedBuild], root, bus, { value: null }, null, state);
   assert.equal(installed, false);
   const report = events.find((event) => event.type === "tools.missing");
-  assert.deepEqual(report.tools, ["zig"]);
+  assert.deepEqual(report.tools, ["totally-unknown-tool"]);
   assert.deepEqual(report.commands, []);
-  assert.equal(report.manual[0].tool, "zig");
+  assert.equal(report.manual[0].tool, "totally-unknown-tool");
   assert.ok(!events.some((event) => event.type === "install.start"), "nothing was executed");
 
   // The same tool is not attempted or announced again in the same job.
@@ -490,6 +511,21 @@ test("a missing build tool is diagnosed, reported once, and respects the off swi
   } finally {
     delete settings.autoInstallTools;
   }
+});
+
+test("a sudo password is sent on stdin and never appears in the command", () => {
+  const plain = applySudoPassword("sudo -n apt-get install -y curl && sudo -n ln -sfn a /usr/local/bin/a", "");
+  assert.equal(plain.exec, plain.display);
+  assert.equal(plain.stdin, "");
+  assert.match(plain.exec, /sudo -n/);
+
+  const secret = "s3cret-value";
+  const prepared = applySudoPassword("sudo -n apt-get install -y curl && sudo -n ln -sfn a /usr/local/bin/a", secret);
+  assert.equal(prepared.stdin, `${secret}\n${secret}\n`);
+  assert.doesNotMatch(prepared.exec, /sudo -n/);
+  assert.equal(prepared.exec.includes(secret), false);
+  assert.equal(prepared.display.includes(secret), false);
+  assert.equal(redactSecret(`failed ${secret} again`, secret), "failed •••• again");
 });
 
 test("the LLM request only carries fields the configured provider accepts", () => {
@@ -616,7 +652,7 @@ test("reply content given as a list of parts is read as text", async () => {
 test("a command is typed out at the terminal prompt before it runs", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "rt-typed-"));
   const terminalRef = { value: null };
-  await runAndReport("build", `node -e "console.log(40+2)"`, root, () => {}, terminalRef, null);
+  await withoutHungSecret(() => runAndReport("build", `node -e "console.log(40+2)"`, root, () => {}, terminalRef, null));
   const terminal = terminals[terminals.length - 1];
   // Prompt, then the whole command, then a newline, then the output.
   const promptAt = terminal.output.indexOf("$ ");
@@ -665,4 +701,171 @@ test("typing rhythm follows a live base-delay change", () => {
   const fast = rhythm.delayFor("a");
   assert.ok(slow >= 85 && slow <= 115, `slow=${slow}`);
   assert.ok(fast >= 8 && fast <= 12, `fast=${fast}`);
+});
+
+test("a typed integrated-terminal command runs once and a long command is not pasted", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "rt-integrated-"));
+  const command = `node -e "require('fs').appendFileSync('count.txt','x');console.log('built ok')"` + " ".repeat(90);
+  assert.ok(command.length > 160);
+  const typed = [];
+  const keys = [];
+  const startExec = new vscodeStub.EventEmitter();
+  const endExec = new vscodeStub.EventEmitter();
+  vscodeStub.window.onDidStartTerminalShellExecution = startExec.event;
+  vscodeStub.window.onDidEndTerminalShellExecution = endExec.event;
+  const previous = {
+    typingDelayMs: settings.typingDelayMs,
+    humanize: settings.humanize,
+    min: settings["mouse.decisionMinMs"],
+    max: settings["mouse.decisionMaxMs"],
+  };
+  settings.typingDelayMs = 1;
+  settings.humanize = false;
+  settings["mouse.decisionMinMs"] = 0;
+  settings["mouse.decisionMaxMs"] = 0;
+  setHumanInputForTest({
+    enabled: true,
+    async windowRect() { return { left: 0, top: 0, right: 1400, bottom: 900 }; },
+    async moveTo() {},
+    async click() {},
+    async scroll() {},
+    async focus() {},
+    async typeChar(ch) { typed.push(ch); },
+    async key(name) {
+      keys.push(name);
+      if (name !== "Return") return;
+      const term = terminals[terminals.length - 1];
+      const child = spawn(command.trim(), { shell: true, cwd: root });
+      let output = "";
+      child.stdout.on("data", (chunk) => { output += chunk; });
+      child.stderr.on("data", (chunk) => { output += chunk; });
+      const code = await new Promise((resolve) => child.on("close", resolve));
+      startExec.fire({
+        terminal: term,
+        execution: { async *read() { if (output) yield output; } },
+      });
+      endExec.fire({ terminal: term, exitCode: code });
+    },
+  });
+  const events = [];
+  try {
+    const result = await withoutHungSecret(() => runAndReport(
+      "build", command, root, (event) => events.push(event), { value: null }, null
+    ));
+    assert.equal(typed.join(""), command);
+    assert.deepEqual(keys, ["Return"]);
+    assert.equal(result.exitCode, 0);
+    assert.match(result.output, /built ok/);
+    assert.equal(fs.readFileSync(path.join(root, "count.txt"), "utf8"), "x");
+    const end = events.find((event) => event.type === "build.end");
+    assert.equal(end.command, command);
+    assert.equal(terminals[terminals.length - 1].output, "");
+  } finally {
+    setHumanInputForTest(null);
+    settings.typingDelayMs = previous.typingDelayMs;
+    if (previous.humanize === undefined) delete settings.humanize;
+    else settings.humanize = previous.humanize;
+    if (previous.min === undefined) delete settings["mouse.decisionMinMs"];
+    else settings["mouse.decisionMinMs"] = previous.min;
+    if (previous.max === undefined) delete settings["mouse.decisionMaxMs"];
+    else settings["mouse.decisionMaxMs"] = previous.max;
+    delete vscodeStub.window.onDidStartTerminalShellExecution;
+    delete vscodeStub.window.onDidEndTerminalShellExecution;
+  }
+});
+
+test("a sudo password is sent on stdin and never typed or reported", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "rt-sudo-"));
+  const secret = "s3cret-password";
+  const typed = [];
+  const startExec = new vscodeStub.EventEmitter();
+  const endExec = new vscodeStub.EventEmitter();
+  vscodeStub.window.onDidStartTerminalShellExecution = startExec.event;
+  vscodeStub.window.onDidEndTerminalShellExecution = endExec.event;
+  const previous = {
+    typingDelayMs: settings.typingDelayMs,
+    humanize: settings.humanize,
+    min: settings["mouse.decisionMinMs"],
+    max: settings["mouse.decisionMaxMs"],
+    get: fakeContext.secrets.get,
+  };
+  settings.typingDelayMs = 1;
+  settings.humanize = false;
+  settings["mouse.decisionMinMs"] = 0;
+  settings["mouse.decisionMaxMs"] = 0;
+  fakeContext.secrets.get = async () => secret;
+  setHumanInputForTest({
+    enabled: true,
+    async windowRect() { return { left: 0, top: 0, right: 1400, bottom: 900 }; },
+    async moveTo() {},
+    async click() {},
+    async scroll() {},
+    async focus() {},
+    async typeChar(ch) { typed.push(ch); },
+    async key(name) {
+      if (name !== "Return") return;
+      const term = terminals[terminals.length - 1];
+      startExec.fire({
+        terminal: term,
+        execution: { async *read() { yield "ok\n"; } },
+      });
+      endExec.fire({ terminal: term, exitCode: 0 });
+    },
+  });
+  const events = [];
+  try {
+    const result = await runAndReport(
+      "build", "sudo -n echo hi", root, (event) => events.push(event), { value: null }, null
+    );
+    const typedText = typed.join("");
+    assert.equal(typedText, "sudo -n echo hi");
+    assert.equal(typedText.includes(secret), false);
+    assert.equal(typedText.includes("-S"), false);
+    const terminal = terminals[terminals.length - 1];
+    assert.deepEqual(terminal.sent, []);
+    const end = events.find((event) => event.type === "build.end");
+    assert.equal(String(end.command).includes(secret), false);
+    assert.equal(String(end.output).includes(secret), false);
+    assert.equal(result.exitCode, 0);
+
+    typed.length = 0;
+    events.length = 0;
+    extension._test.setSudoTicketForTest(true);
+    await runAndReport(
+      "build", "sudo -n echo hi", root, (event) => events.push(event), { value: null }, null
+    );
+    assert.equal(typed.join(""), "sudo echo hi");
+    assert.equal(typed.join("").includes(secret), false);
+    assert.deepEqual(terminals[terminals.length - 1].sent, []);
+  } finally {
+    extension._test.setSudoTicketForTest(false);
+    setHumanInputForTest(null);
+    fakeContext.secrets.get = previous.get;
+    settings.typingDelayMs = previous.typingDelayMs;
+    if (previous.humanize === undefined) delete settings.humanize;
+    else settings.humanize = previous.humanize;
+    if (previous.min === undefined) delete settings["mouse.decisionMinMs"];
+    else settings["mouse.decisionMinMs"] = previous.min;
+    if (previous.max === undefined) delete settings["mouse.decisionMaxMs"];
+    else settings["mouse.decisionMaxMs"] = previous.max;
+    delete vscodeStub.window.onDidStartTerminalShellExecution;
+    delete vscodeStub.window.onDidEndTerminalShellExecution;
+  }
+});
+
+test("wayland and a missing pointer are not a human-hand session", () => {
+  const { describeInputUnavailable } = require("../human-input.js");
+  const wayland = describeInputUnavailable("linux", { XDG_SESSION_TYPE: "wayland" });
+  assert.equal(wayland.humanHand, false);
+  assert.equal(wayland.reason, "wayland");
+  assert.match(wayland.note, /Editing continues/);
+  const display = describeInputUnavailable("linux", { WAYLAND_DISPLAY: "wayland-0" });
+  assert.equal(display.humanHand, false);
+  assert.equal(display.reason, "wayland");
+  const missing = describeInputUnavailable("linux", {});
+  assert.equal(missing.humanHand, false);
+  assert.equal(missing.reason, "no-xdotool");
+  const win = describeInputUnavailable("win32", {});
+  assert.equal(win.humanHand, false);
+  assert.equal(win.reason, "no-backend");
 });

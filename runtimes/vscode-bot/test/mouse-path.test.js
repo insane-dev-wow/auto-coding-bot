@@ -1,7 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
-const { planPath } = require("../human-input.js");
+const { planPath, planScrollDrifts } = require("../human-input.js");
 
 function seeded(seed) {
   let a = seed >>> 0;
@@ -134,4 +134,21 @@ test("a coarser interval yields fewer points for the same movement", () => {
   const fine = planPath({ x: 0, y: 0 }, { x: 800, y: 600 }, { rng: seeded(12), overshoot: false, interval: 8 });
   const coarse = planPath({ x: 0, y: 0 }, { x: 800, y: 600 }, { rng: seeded(12), overshoot: false, interval: 16 });
   assert.ok(coarse.length < fine.length * 0.7, `fine=${fine.length} coarse=${coarse.length}`);
+});
+
+test("scroll drifts: one offset per wheel tick, often zero, always small", () => {
+  const drifts = planScrollDrifts(12, { rng: seeded(7) });
+  assert.equal(drifts.length, 12);
+  let moved = 0;
+  for (const d of drifts) {
+    assert.ok(Number.isInteger(d.x) && Number.isInteger(d.y));
+    assert.ok(Math.abs(d.x) <= 8 && Math.abs(d.y) <= 6);
+    if (d.x || d.y) moved++;
+  }
+  assert.ok(moved >= 2 && moved <= 10, `moved=${moved}`);
+});
+
+test("scroll drifts respect chance=0 (no movement)", () => {
+  const drifts = planScrollDrifts(20, { rng: seeded(3), chance: 0 });
+  assert.ok(drifts.every((d) => d.x === 0 && d.y === 0));
 });
