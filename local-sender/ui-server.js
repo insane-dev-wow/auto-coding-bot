@@ -28,7 +28,45 @@ const { narratePair } = require("./narration");
 const DEFAULT_PORT = Number(process.env.UI_PORT || PORTS.operatorUi);
 const UI_DIR = path.join(__dirname, "ui");
 const EXAMPLE_JOB = path.join(__dirname, "example-job.json");
+const ENV_FILE = path.join(__dirname, ".env");
 const MAX_BODY_BYTES = 12 * 1024 * 1024;
+
+/** Load local-sender/.env into process.env (does not override existing vars). */
+function loadLocalEnv(filePath = ENV_FILE) {
+  if (!fs.existsSync(filePath)) return;
+  const text = fs.readFileSync(filePath, "utf8");
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#")) continue;
+    const eq = line.indexOf("=");
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim();
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
+    if (Object.prototype.hasOwnProperty.call(process.env, key)) continue;
+    let value = line.slice(eq + 1).trim();
+    if (
+      (value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'"))
+    ) {
+      value = value.slice(1, -1);
+    }
+    process.env[key] = value;
+  }
+}
+
+loadLocalEnv();
+
+function architectureLlmConfig() {
+  const apiKey = String(process.env.ARCHITECTURE_LLM_API_KEY || "").trim();
+  const baseUrl = String(process.env.ARCHITECTURE_LLM_BASE_URL || "").trim();
+  const model = String(process.env.ARCHITECTURE_LLM_MODEL || "").trim();
+  return {
+    apiKey,
+    baseUrl: baseUrl || undefined,
+    model: model || undefined,
+    configured: Boolean(apiKey),
+  };
+}
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -162,18 +200,31 @@ function createRequestHandler(port) {
       }
 
       // System design interview assist (LLM → PlantUML views → Excalidraw).
-      // apiKey is used for this request only and is not written to disk.
+      // LLM credentials come from local-sender/.env (ARCHITECTURE_LLM_*), not the browser.
+      if (url.pathname === "/api/architecture/config" && req.method === "GET") {
+        const cfg = architectureLlmConfig();
+        return json(res, 200, {
+          configured: cfg.configured,
+          baseUrl: cfg.baseUrl || "https://api.anthropic.com/v1",
+          model: cfg.model || "claude-opus-5-5",
+          envFile: "local-sender/.env",
+        });
+      }
       if (url.pathname === "/api/architecture/run" && req.method === "POST") {
         const body = await readJson(req);
         const problem = typeof body.problem === "string" ? body.problem.trim() : "";
-        const apiKey = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
         if (!problem) return json(res, 400, { error: "problem required" });
-        if (!apiKey) return json(res, 400, { error: "apiKey required" });
+        const cfg = architectureLlmConfig();
+        if (!cfg.apiKey) {
+          return json(res, 400, {
+            error: "ARCHITECTURE_LLM_API_KEY missing — set it in local-sender/.env (see .env.example)",
+          });
+        }
         const result = await runPipeline({
           problem,
-          apiKey,
-          baseUrl: body.baseUrl,
-          model: body.model,
+          apiKey: cfg.apiKey,
+          baseUrl: (typeof body.baseUrl === "string" && body.baseUrl.trim()) || cfg.baseUrl,
+          model: (typeof body.model === "string" && body.model.trim()) || cfg.model,
           options: body.options && typeof body.options === "object" ? body.options : {},
         });
         if (result.error) return json(res, 502, result);
@@ -400,8 +451,14 @@ function getUiServerState() {
 if (require.main === module) {
   startUiServer()
     .then(({ url }) => {
+      const cfg = architectureLlmConfig();
       console.log(`Remote Typist UI  →  ${url}`);
       console.log(`Open that URL to start, pause, resume, cancel, and change speed.`);
+      console.log(
+        cfg.configured
+          ? "Architecture LLM key: loaded from local-sender/.env"
+          : "Architecture LLM key: missing — set ARCHITECTURE_LLM_API_KEY in local-sender/.env"
+      );
     })
     .catch((err) => {
       console.error(err);

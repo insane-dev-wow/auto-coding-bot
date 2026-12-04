@@ -5,3 +5,5 @@ dist/
 Thumbs.db
 *.vsix
 .remote-typist-backups/
+.env
+**/.env

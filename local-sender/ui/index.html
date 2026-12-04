@@ -127,7 +127,7 @@
         <h2>System design interview</h2>
         <p class="hint muted-line">
           Three-window workflow: LLM assistant → <strong>PlantUML</strong> → <strong>Excalidraw</strong>.
-          No friend PC needed. The API key is used for this request only and is not stored.
+          No friend PC needed. LLM credentials come from <code>local-sender/.env</code>.
         </p>
 
         <div class="grid two">
@@ -140,10 +140,7 @@
             <input id="archModel" type="text" value="claude-opus-5-5" autocomplete="off" />
           </label>
         </div>
-        <label class="diagram-source-label">
-          <span>LLM API key (session only)</span>
-          <input id="archApiKey" type="password" autocomplete="off" placeholder="sk-ant-… / nvapi-…" />
-        </label>
+        <p id="archCredStatus" class="hint muted-line">Checking local .env credentials…</p>
         <label class="diagram-source-label">
           <span>Design problem</span>
           <textarea id="archProblem" spellcheck="true" rows="5" aria-label="System design problem" placeholder="Paste a system design interview problem…"></textarea>

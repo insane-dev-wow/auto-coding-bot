@@ -52,11 +52,22 @@ test("operator UI can preview PlantUML and get open-in-tool URLs", async () => {
     assert.equal(custom.status, 200);
     assert.ok(custom.data.pngUrl.includes("/png/"));
 
-    const missingKey = await request(TEST_PORT, "POST", "/api/architecture/run", {
-      problem: "Design a URL shortener",
-    });
-    assert.equal(missingKey.status, 400);
-    assert.match(missingKey.data.error, /apiKey/);
+    const prevKey = process.env.ARCHITECTURE_LLM_API_KEY;
+    delete process.env.ARCHITECTURE_LLM_API_KEY;
+    try {
+      const cfg = await request(TEST_PORT, "GET", "/api/architecture/config");
+      assert.equal(cfg.status, 200);
+      assert.equal(cfg.data.configured, false);
+
+      const missingKey = await request(TEST_PORT, "POST", "/api/architecture/run", {
+        problem: "Design a URL shortener",
+      });
+      assert.equal(missingKey.status, 400);
+      assert.match(missingKey.data.error, /ARCHITECTURE_LLM_API_KEY/);
+    } finally {
+      if (prevKey === undefined) delete process.env.ARCHITECTURE_LLM_API_KEY;
+      else process.env.ARCHITECTURE_LLM_API_KEY = prevKey;
+    }
 
     const excalidraw = await request(TEST_PORT, "GET", "/api/architecture/excalidraw");
     assert.equal(excalidraw.status, 200);

@@ -58,14 +58,16 @@ One Prompt box; Start / Send now / Pause / Resume / Cancel / Ask; Live EN+FR nar
 ### System design tab
 
 1. Tab open auto-loads a simple UML sample (no LLM)  
-2. Optional: paste problem + API key → **Generate package**  
-3. **Open in PlantUML** / Preview / Download `.puml`  
-4. **Open Excalidraw** + **Download .excalidraw**
+2. Credentials: `local-sender/.env` (`ARCHITECTURE_LLM_API_KEY`, optional `ARCHITECTURE_LLM_BASE_URL` / `ARCHITECTURE_LLM_MODEL`)  
+3. Optional: paste problem → **Generate package**  
+4. **Open in PlantUML** / Preview / Download `.puml`  
+5. **Open Excalidraw** + **Download .excalidraw**
 
 APIs:
 
 - `GET /api/diagrams/plantuml/sample`
-- `POST /api/architecture/run` `{ problem, apiKey, baseUrl?, model? }`
+- `GET /api/architecture/config` (whether `.env` key is set; never returns the key)
+- `POST /api/architecture/run` `{ problem, baseUrl?, model? }`
 - `POST /api/diagrams/plantuml` `{ source }`
 
 See [architecture-bot.md](./architecture-bot.md).

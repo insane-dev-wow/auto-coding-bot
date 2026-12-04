@@ -72,7 +72,7 @@
     shell: document.querySelector(".shell"),
     archBaseUrl: $("archBaseUrl"),
     archModel: $("archModel"),
-    archApiKey: $("archApiKey"),
+    archCredStatus: $("archCredStatus"),
     archProblem: $("archProblem"),
     archNote: $("archNote"),
     archTabs: $("archTabs"),
@@ -130,11 +130,14 @@
     if (location.hash.replace(/^#/, "") !== next) {
       history.replaceState(null, "", `#${next}`);
     }
-    if (next === "architecture" && !architectureSampleLoaded) {
-      architectureSampleLoaded = true;
-      loadDiagramSample().catch((err) => {
-        if (els.diagramNote) els.diagramNote.textContent = err.message;
-      });
+    if (next === "architecture") {
+      loadArchitectureConfig().catch(() => { /* status text already set */ });
+      if (!architectureSampleLoaded) {
+        architectureSampleLoaded = true;
+        loadDiagramSample().catch((err) => {
+          if (els.diagramNote) els.diagramNote.textContent = err.message;
+        });
+      }
     }
   }
 
@@ -148,15 +151,20 @@
     if (fit) {
       img.style.width = "";
       img.style.height = "";
+      img.style.maxWidth = "";
+      img.style.maxHeight = "";
       if (els.diagramZoomLabel) els.diagramZoomLabel.textContent = "Fit";
       return;
     }
     const scale = Math.max(0.4, Math.min(3, Number(diagramZoom) || 1));
     diagramZoom = scale;
-    const natural = img.naturalWidth || 0;
-    if (natural > 0) {
-      img.style.width = `${Math.round(natural * scale)}px`;
+    const naturalW = img.naturalWidth || 0;
+    // Size from intrinsic width so wide/tall UML scrolls inside the stage (X + Y).
+    if (naturalW > 0) {
+      img.style.width = `${Math.round(naturalW * scale)}px`;
       img.style.height = "auto";
+      img.style.maxWidth = "none";
+      img.style.maxHeight = "none";
     } else {
       img.style.width = `${Math.round(scale * 100)}%`;
       img.style.height = "auto";
@@ -769,16 +777,23 @@
       return;
     }
     els.diagramSource.value = links.source || els.diagramSource.value;
-    // Prefer SVG for crisp scaling in the large stage.
+    // Prefer SVG for crisp scaling; PNG fallback if SVG URL missing.
     const url = links.svgUrl || links.pngUrl;
     els.diagramPreview.onload = () => {
       setDiagramZoom("fit");
       els.diagramPreviewWrap.scrollTop = 0;
       els.diagramPreviewWrap.scrollLeft = 0;
     };
+    els.diagramPreview.onerror = () => {
+      if (links.pngUrl && els.diagramPreview.src !== links.pngUrl) {
+        els.diagramPreview.src = links.pngUrl;
+        return;
+      }
+      els.diagramNote.textContent = "Preview failed to load. Try Open in PlantUML.";
+    };
     els.diagramPreview.src = url;
     els.diagramPreviewWrap.hidden = false;
-    els.diagramNote.textContent = "Preview below — use Fit / zoom, or Open in PlantUML for the full tool.";
+    els.diagramNote.textContent = "Preview below — scroll / zoom inside the viewer, or Open in PlantUML.";
     els.diagramPreviewWrap.scrollIntoView({ behavior: "smooth", block: "nearest" });
   }
 
@@ -894,15 +909,30 @@
     URL.revokeObjectURL(url);
   }
 
+  async function loadArchitectureConfig() {
+    if (!els.archCredStatus) return;
+    try {
+      const res = await fetch("/api/architecture/config");
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `config failed (${res.status})`);
+      if (data.baseUrl && els.archBaseUrl && !els.archBaseUrl.dataset.touched) {
+        els.archBaseUrl.value = data.baseUrl;
+      }
+      if (data.model && els.archModel && !els.archModel.dataset.touched) {
+        els.archModel.value = data.model;
+      }
+      els.archCredStatus.textContent = data.configured
+        ? "LLM key loaded from local-sender/.env."
+        : "Set ARCHITECTURE_LLM_API_KEY in local-sender/.env (copy from .env.example), then restart npm run ui.";
+    } catch (err) {
+      els.archCredStatus.textContent = err.message || "Could not read architecture config.";
+    }
+  }
+
   async function runArchitecture() {
     const problem = els.archProblem.value.trim();
-    const apiKey = els.archApiKey.value.trim();
     if (!problem) {
       els.archNote.textContent = "Paste a system design problem first.";
-      return;
-    }
-    if (!apiKey) {
-      els.archNote.textContent = "Enter an LLM API key for this session (not stored).";
       return;
     }
     els.btnArchRun.disabled = true;
@@ -913,7 +943,6 @@
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           problem,
-          apiKey,
           baseUrl: els.archBaseUrl.value.trim(),
           model: els.archModel.value.trim(),
           options: { difficulty: "intermediate" },
@@ -964,6 +993,16 @@
     els.btnZoomOut.addEventListener("click", () => {
       const base = diagramZoom === "fit" ? 1 : Number(diagramZoom) || 1;
       setDiagramZoom(Math.max(0.4, Math.round((base - 0.25) * 100) / 100));
+    });
+  }
+  if (els.archBaseUrl) {
+    els.archBaseUrl.addEventListener("input", () => {
+      els.archBaseUrl.dataset.touched = "1";
+    });
+  }
+  if (els.archModel) {
+    els.archModel.addEventListener("input", () => {
+      els.archModel.dataset.touched = "1";
     });
   }
   els.btnArchRun.addEventListener("click", () => {

@@ -29,6 +29,8 @@ html, body {
 
 .shell {
   max-width: 920px;
+  width: 100%;
+  min-width: 0;
   margin: 0 auto;
   padding: 2rem 1.25rem 3.5rem;
   display: grid;
@@ -75,6 +77,7 @@ html, body {
 .page {
   display: grid;
   gap: 1rem;
+  min-width: 0;
 }
 
 .page[hidden] {
@@ -146,6 +149,7 @@ html, body {
   border-radius: var(--radius);
   padding: 1rem 1.1rem 1.15rem;
   box-shadow: var(--shadow);
+  min-width: 0;
 }
 
 .panel h2 {
@@ -493,10 +497,15 @@ input[type="range"] {
     linear-gradient(90deg, rgba(11, 31, 68, 0.04) 1px, transparent 1px) 0 0 / 24px 24px,
     linear-gradient(rgba(11, 31, 68, 0.04) 1px, transparent 1px) 0 0 / 24px 24px,
     #f7f9fc;
-  overflow: auto;
+  /* Fixed scrollport so wide/tall UML stays inside the viewer */
+  overflow-x: auto;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   width: 100%;
-  min-height: min(70vh, 640px);
+  max-width: 100%;
+  height: min(70vh, 640px);
   max-height: min(80vh, 900px);
+  min-height: 280px;
   -webkit-overflow-scrolling: touch;
 }
 
@@ -504,10 +513,20 @@ input[type="range"] {
   display: flex;
   align-items: center;
   justify-content: center;
-  min-width: 100%;
-  min-height: min(70vh, 640px);
-  padding: 1.5rem;
   box-sizing: border-box;
+  padding: 1.5rem;
+  /* Grow with the image so the stage can scroll X and Y */
+  width: max-content;
+  height: max-content;
+  min-width: 100%;
+  min-height: 100%;
+}
+
+.diagram-stage.mode-fit .diagram-stage-inner {
+  width: 100%;
+  height: 100%;
+  max-width: 100%;
+  max-height: 100%;
 }
 
 .diagram-stage img {
@@ -515,6 +534,7 @@ input[type="range"] {
   width: auto;
   height: auto;
   max-width: none;
+  flex: 0 0 auto;
   background: #fff;
   border: 1px solid var(--line);
   border-radius: 6px;
@@ -525,8 +545,10 @@ input[type="range"] {
 
 .diagram-stage.mode-fit img {
   width: auto !important;
-  max-width: calc(100% - 0.5rem);
   height: auto !important;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
 }
 
 .diagram-source-details {
@@ -550,7 +572,8 @@ input[type="range"] {
 }
 
 .diagram-panel {
-  overflow: visible;
+  overflow: hidden;
+  max-width: 100%;
 }
 
 #state.state-running,

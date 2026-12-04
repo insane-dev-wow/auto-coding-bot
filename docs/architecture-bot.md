@@ -152,22 +152,18 @@ runtimes/architecture-bot/
 Operator UI tab **System design** (`npm run ui` → `#architecture`):
 
 1. Opening the tab auto-loads a tiny PlantUML sample (`GET /api/diagrams/plantuml/sample`) — no LLM.  
-2. For a full run: enter problem + LLM API key (session only) → **Generate package** → `POST /api/architecture/run`.  
-3. Preview UML tabs → **Open in PlantUML**.  
-4. **Open Excalidraw** + **Download .excalidraw** (import the file into Excalidraw).
+2. Put `ARCHITECTURE_LLM_API_KEY` (and optional base URL / model) in `local-sender/.env` — see `.env.example`. Restart `npm run ui` after edits.  
+3. Paste a problem → **Generate package** → `POST /api/architecture/run` (server reads the key from `.env`; the browser never sends it).  
+4. Preview UML tabs → **Open in PlantUML**.  
+5. **Open Excalidraw** + **Download .excalidraw** (import the file into Excalidraw).
 
-VS Code coding controls live on the separate **VS Code bot** tab (`#vscode`).
+VS Code coding controls live on the separate **VS Code bot** tab (`#vscode`). Friend SecretStorage is unchanged for that bot.
 
 Matches the three-window guide: LLM assistant + PlantUML renderer + whiteboard.
-
-## Later
-
-1. Friend Job/SSE listener for `bot: "architecture"` (key stays in SecretStorage).  
-2. Register EN/FR progress events in `narration.js`.
 
 ## What not to do
 
 - Generate conflicting UML vs narration  
 - Use `code-generator` edit `steps[]` for this bot  
-- Put LLM keys on the operator PC  
+- Commit `local-sender/.env` with a real key  
 - Fake vscode typing for architecture output  

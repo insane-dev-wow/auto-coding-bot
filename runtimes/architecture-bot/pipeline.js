@@ -31,7 +31,7 @@ async function runPipeline(job) {
     return {
       step: STEPS.ANALYZE,
       package: null,
-      error: "apiKey required (interview assist uses an LLM key for this session only; it is not stored)",
+      error: "apiKey required",
     };
   }
 

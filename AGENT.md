@@ -124,7 +124,8 @@ Mock default: `8788` / token `test-token`.
 
 - Loopback by default; recommend SSH tunnel / VPN. Do not expose publicly.
 - Shared **Bearer token** required; `CHANGE-ME` or an empty token is rejected by the listener.
-- LLM API key stays in friend PC `SecretStorage` only; a job's `options.baseUrl` is ignored unless `remoteTypist.allowJobBaseUrl` is set, so a job cannot redirect the key.
+- VS Code bot LLM API key stays in friend PC `SecretStorage` only; a job's `options.baseUrl` is ignored unless `remoteTypist.allowJobBaseUrl` is set, so a job cannot redirect the key.
+- System design (architecture) operator assist uses `ARCHITECTURE_LLM_*` from `local-sender/.env` on the operator PC only (never commit real keys; never send the key from the browser).
 - Edit paths sandboxed to repo root; without a pinned `repoRoot`, a job's `repo` must be inside the open workspace.
 - `/health` reveals the repo path and model only to the token holder. The UI proxy accepts same-origin JSON requests only.
 - Build/test/setup commands from the job **run as-is** (no command allowlist). Only trusted jobs.
