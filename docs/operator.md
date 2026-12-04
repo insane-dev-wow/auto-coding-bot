@@ -44,4 +44,28 @@ await stopUiServer();
 
 ## Control UX (must keep)
 
+Top **navigator tabs** separate the two operator surfaces:
+
+| Tab | URL hash | Purpose |
+|---|---|---|
+| **VS Code bot** | `#vscode` | Friend PC coding: Prompt, Start / Send now / Pause / Resume / Cancel / Ask, Live EN+FR narration |
+| **System design** | `#architecture` | Interview assist: LLM package → PlantUML → Excalidraw (no friend PC) |
+
+### VS Code bot tab
+
 One Prompt box; Start / Send now / Pause / Resume / Cancel / Ask; Live EN+FR narration.
+
+### System design tab
+
+1. Tab open auto-loads a simple UML sample (no LLM)  
+2. Optional: paste problem + API key → **Generate package**  
+3. **Open in PlantUML** / Preview / Download `.puml`  
+4. **Open Excalidraw** + **Download .excalidraw**
+
+APIs:
+
+- `GET /api/diagrams/plantuml/sample`
+- `POST /api/architecture/run` `{ problem, apiKey, baseUrl?, model? }`
+- `POST /api/diagrams/plantuml` `{ source }`
+
+See [architecture-bot.md](./architecture-bot.md).

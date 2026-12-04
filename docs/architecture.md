@@ -34,7 +34,7 @@ Do not collapse this into a single-machine app unless explicitly requested.
 | `runtimes/vscode-bot/` | **VS Code / Black Rabbit friend bot** | Active |
 | `runtimes/chrome-bot/` | Chrome bot (uses code-generator; no actuators yet) | Stub |
 | `runtimes/review-bot/` | Review bot | Empty stub |
-| `runtimes/architecture-bot/` | Architecture bot | Empty stub |
+| `runtimes/architecture-bot/` | System design interview (LLM → PlantUML → Excalidraw) | Operator assist ready |
 | `remote-extension/` | Pointer only → use `runtimes/vscode-bot/` | Redirect |
 | `scripts/` | Deploy, diagnose, LLM check | Active |
 | `docs/` | Architecture docs (keep in sync with code) | Active |
@@ -54,7 +54,7 @@ Do not collapse this into a single-machine app unless explicitly requested.
 | `vscode` (default) | `runtimes/vscode-bot/` | Editor, Explorer, terminal, OS mouse |
 | `chrome` | `runtimes/chrome-bot/` | Tabs / DOM (not implemented) |
 | `review` | `runtimes/review-bot/` | Analyze / comment (empty) |
-| `architecture` | `runtimes/architecture-bot/` | Integration skills (empty) |
+| `architecture` | `runtimes/architecture-bot/` | Interview package: analyze → PlantUML → narration (see [architecture-bot.md](./architecture-bot.md)) |
 
 Operator UI stays **one Prompt box** and Start / Send now / Pause / Resume / Cancel / Ask.
 

@@ -30,14 +30,19 @@ Path: `runtimes/chrome-bot/`
 
 Path: `runtimes/review-bot/` — `implemented: false`.
 
-## Architecture (`bot: "architecture"`) — empty stub
+## Architecture (`bot: "architecture"`) — interview assist
 
-Path: `runtimes/architecture-bot/` — `implemented: false`.
+Path: `runtimes/architecture-bot/` — `implemented: true` (operator assist).
+
+- LLM package → PlantUML view links → Excalidraw scene.
+- Uses `@remote-typist/code-generator` **only** as the chat HTTP client (not edit `steps[]`).
+- Operator UI: **System design interview** panel.
+- Design: [architecture-bot.md](./architecture-bot.md).
 
 ## Adding a runtime
 
 1. Confirm `bot` in `packages/core/protocol.js`.
 2. Implement Job/SSE control API.
-3. If it generates code, call `code-generator` — do not fork prompts into the runtime.
+3. Code-edit bots (vscode/chrome): use `code-generator`. Design/interview bot: own planner (see architecture-bot).
 4. Keep actuators private to the runtime package.
-5. Update this file + [architecture.md](./architecture.md) + [code-generator.md](./code-generator.md) if the generator API changes.
+5. Update this file + matching docs under `docs/`.

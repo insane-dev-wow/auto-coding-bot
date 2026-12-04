@@ -3,6 +3,18 @@
   const PROMPT_KEY = "remoteTypist.prompt";
   const SPEED_KEY = "remoteTypist.speed";
   const SCRIPTED_KEY = "remoteTypist.scripted";
+  const PAGE_KEY = "remoteTypist.uiPage";
+
+  const PAGE_COPY = {
+    vscode: {
+      tagline: "Remote senior coding — live on the friend PC",
+      title: "Black Rabbit — VS Code bot",
+    },
+    architecture: {
+      tagline: "System design interview — LLM, PlantUML, Excalidraw",
+      title: "Black Rabbit — System design",
+    },
+  };
 
   const DEFAULT_OPTIONS = {
     typingDelayMs: 96,
@@ -44,7 +56,46 @@
     solutionNote: $("solutionNote"),
     solutionTabs: $("solutionTabs"),
     solutionCode: $("solutionCode"),
+    diagramSource: $("diagramSource"),
+    diagramNote: $("diagramNote"),
+    diagramPreviewWrap: $("diagramPreviewWrap"),
+    diagramPreview: $("diagramPreview"),
+    diagramToolbar: $("diagramToolbar"),
+    diagramZoomLabel: $("diagramZoomLabel"),
+    btnZoomOut: $("btnZoomOut"),
+    btnZoomFit: $("btnZoomFit"),
+    btnZoom100: $("btnZoom100"),
+    btnZoomIn: $("btnZoomIn"),
+    btnDiagramPreview: $("btnDiagramPreview"),
+    btnDiagramOpen: $("btnDiagramOpen"),
+    btnDiagramDownload: $("btnDiagramDownload"),
+    shell: document.querySelector(".shell"),
+    archBaseUrl: $("archBaseUrl"),
+    archModel: $("archModel"),
+    archApiKey: $("archApiKey"),
+    archProblem: $("archProblem"),
+    archNote: $("archNote"),
+    archTabs: $("archTabs"),
+    archNarration: $("archNarration"),
+    btnArchRun: $("btnArchRun"),
+    btnExcalidrawOpen: $("btnExcalidrawOpen"),
+    btnExcalidrawDownload: $("btnExcalidrawDownload"),
+    diagramKindTabs: $("diagramKindTabs"),
+    tagline: $("tagline"),
+    metaChip: $("metaChip"),
+    navVscode: $("navVscode"),
+    navArchitecture: $("navArchitecture"),
+    pageVscode: $("pageVscode"),
+    pageArchitecture: $("pageArchitecture"),
   };
+
+  let architectureSampleLoaded = false;
+
+  let diagramLinks = null;
+  let architectureDiagrams = [];
+  let excalidrawBoard = null;
+  /** @type {"fit"|number} */
+  let diagramZoom = "fit";
 
   let jobId = null;
   let running = false;
@@ -60,6 +111,72 @@
   function setState(name) {
     els.state.textContent = name;
     els.state.className = `state-${name}`;
+  }
+
+  function showPage(page) {
+    const next = page === "architecture" ? "architecture" : "vscode";
+    const copy = PAGE_COPY[next];
+    els.pageVscode.hidden = next !== "vscode";
+    els.pageArchitecture.hidden = next !== "architecture";
+    els.navVscode.classList.toggle("active", next === "vscode");
+    els.navArchitecture.classList.toggle("active", next === "architecture");
+    els.navVscode.setAttribute("aria-current", next === "vscode" ? "page" : "false");
+    els.navArchitecture.setAttribute("aria-current", next === "architecture" ? "page" : "false");
+    els.metaChip.hidden = next !== "vscode";
+    if (els.shell) els.shell.classList.toggle("shell-wide", next === "architecture");
+    if (els.tagline) els.tagline.textContent = copy.tagline;
+    document.title = copy.title;
+    try { localStorage.setItem(PAGE_KEY, next); } catch (_) { /* ignore */ }
+    if (location.hash.replace(/^#/, "") !== next) {
+      history.replaceState(null, "", `#${next}`);
+    }
+    if (next === "architecture" && !architectureSampleLoaded) {
+      architectureSampleLoaded = true;
+      loadDiagramSample().catch((err) => {
+        if (els.diagramNote) els.diagramNote.textContent = err.message;
+      });
+    }
+  }
+
+  function applyDiagramZoom() {
+    const img = els.diagramPreview;
+    const stage = els.diagramPreviewWrap;
+    if (!img || !stage) return;
+    const fit = diagramZoom === "fit";
+    stage.classList.toggle("mode-fit", fit);
+    img.style.transform = "";
+    if (fit) {
+      img.style.width = "";
+      img.style.height = "";
+      if (els.diagramZoomLabel) els.diagramZoomLabel.textContent = "Fit";
+      return;
+    }
+    const scale = Math.max(0.4, Math.min(3, Number(diagramZoom) || 1));
+    diagramZoom = scale;
+    const natural = img.naturalWidth || 0;
+    if (natural > 0) {
+      img.style.width = `${Math.round(natural * scale)}px`;
+      img.style.height = "auto";
+    } else {
+      img.style.width = `${Math.round(scale * 100)}%`;
+      img.style.height = "auto";
+    }
+    if (els.diagramZoomLabel) els.diagramZoomLabel.textContent = `${Math.round(scale * 100)}%`;
+  }
+
+  function setDiagramZoom(next) {
+    diagramZoom = next;
+    applyDiagramZoom();
+  }
+
+  function pageFromLocation() {
+    const hash = (location.hash || "").replace(/^#/, "");
+    if (hash === "architecture" || hash === "vscode") return hash;
+    try {
+      const saved = localStorage.getItem(PAGE_KEY);
+      if (saved === "architecture" || saved === "vscode") return saved;
+    } catch (_) { /* ignore */ }
+    return "vscode";
   }
 
   function syncButtons() {
@@ -640,6 +757,227 @@
     els.btnCopySolution.textContent = ok ? "Copied" : "Copy failed";
     setTimeout(() => { els.btnCopySolution.textContent = "Copy solution"; }, 1200);
   });
+  function setDiagramLinks(links) {
+    diagramLinks = links && links.svgUrl ? links : null;
+    els.btnDiagramOpen.disabled = !diagramLinks;
+    els.btnDiagramDownload.disabled = !diagramLinks;
+    if (els.diagramToolbar) els.diagramToolbar.hidden = !diagramLinks;
+    if (!diagramLinks) {
+      els.diagramPreviewWrap.hidden = true;
+      els.diagramPreview.removeAttribute("src");
+      els.diagramPreview.style.transform = "";
+      return;
+    }
+    els.diagramSource.value = links.source || els.diagramSource.value;
+    // Prefer SVG for crisp scaling in the large stage.
+    const url = links.svgUrl || links.pngUrl;
+    els.diagramPreview.onload = () => {
+      setDiagramZoom("fit");
+      els.diagramPreviewWrap.scrollTop = 0;
+      els.diagramPreviewWrap.scrollLeft = 0;
+    };
+    els.diagramPreview.src = url;
+    els.diagramPreviewWrap.hidden = false;
+    els.diagramNote.textContent = "Preview below — use Fit / zoom, or Open in PlantUML for the full tool.";
+    els.diagramPreviewWrap.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+
+  function renderDiagramKindTabs() {
+    els.diagramKindTabs.innerHTML = "";
+    if (!architectureDiagrams.length) {
+      els.diagramKindTabs.hidden = true;
+      return;
+    }
+    els.diagramKindTabs.hidden = false;
+    architectureDiagrams.forEach((d, index) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "tab" + (index === 0 ? " active" : "");
+      btn.textContent = d.title || d.key;
+      btn.addEventListener("click", () => {
+        [...els.diagramKindTabs.querySelectorAll(".tab")].forEach((t) => t.classList.remove("active"));
+        btn.classList.add("active");
+        setDiagramLinks(d);
+      });
+      els.diagramKindTabs.appendChild(btn);
+    });
+    setDiagramLinks(architectureDiagrams[0]);
+  }
+
+  function showArchitecturePackage(result) {
+    const pack = result.package || {};
+    architectureDiagrams = Array.isArray(result.diagrams) ? result.diagrams.filter((d) => d.svgUrl) : [];
+    excalidrawBoard = result.whiteboard || null;
+    els.btnExcalidrawDownload.disabled = !(excalidrawBoard && excalidrawBoard.scene);
+
+    const sections = [
+      ["Narration", result.narration || pack.interviewNarration],
+      ["Overview", pack.architectureOverview],
+      ["Trade-offs", pack.tradeoffs],
+      ["Summary", pack.summary],
+    ].filter(([, text]) => text && String(text).trim());
+
+    els.archTabs.innerHTML = "";
+    if (!sections.length) {
+      els.archTabs.hidden = true;
+      els.archNarration.hidden = true;
+    } else {
+      els.archTabs.hidden = false;
+      els.archNarration.hidden = false;
+      let active = 0;
+      const paint = () => {
+        els.archNarration.textContent = sections[active][1];
+        [...els.archTabs.querySelectorAll(".tab")].forEach((t, i) => {
+          t.classList.toggle("active", i === active);
+        });
+      };
+      sections.forEach(([title], index) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "tab" + (index === 0 ? " active" : "");
+        btn.textContent = title;
+        btn.addEventListener("click", () => {
+          active = index;
+          paint();
+        });
+        els.archTabs.appendChild(btn);
+      });
+      paint();
+    }
+
+    renderDiagramKindTabs();
+    els.archNote.textContent = architectureDiagrams.length
+      ? `Package ready — ${architectureDiagrams.length} diagram(s). Open PlantUML / Excalidraw to present.`
+      : "Package ready, but no PlantUML diagrams were returned.";
+  }
+
+  async function previewDiagram() {
+    const source = els.diagramSource.value.trim();
+    if (!source) {
+      els.diagramNote.textContent = "Paste PlantUML source first.";
+      return;
+    }
+    els.diagramNote.textContent = "Rendering…";
+    const res = await fetch("/api/diagrams/plantuml", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ source }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `preview failed (${res.status})`);
+    setDiagramLinks(data);
+  }
+
+  async function loadDiagramSample() {
+    els.diagramNote.textContent = "Loading sample…";
+    const res = await fetch("/api/diagrams/plantuml/sample");
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `sample failed (${res.status})`);
+    architectureDiagrams = [{ title: "Sample", ...data }];
+    renderDiagramKindTabs();
+    els.diagramNote.textContent = "Sample UML loaded (no LLM). Zoom or Open in PlantUML.";
+  }
+
+  function openDiagramInPlantuml() {
+    if (!diagramLinks || !diagramLinks.editUrl) return;
+    window.open(diagramLinks.editUrl, "_blank", "noopener,noreferrer");
+  }
+
+  function downloadDiagramPuml() {
+    if (!diagramLinks || !diagramLinks.source) return;
+    const blob = new Blob([diagramLinks.source], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "architecture.puml";
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  async function runArchitecture() {
+    const problem = els.archProblem.value.trim();
+    const apiKey = els.archApiKey.value.trim();
+    if (!problem) {
+      els.archNote.textContent = "Paste a system design problem first.";
+      return;
+    }
+    if (!apiKey) {
+      els.archNote.textContent = "Enter an LLM API key for this session (not stored).";
+      return;
+    }
+    els.btnArchRun.disabled = true;
+    els.archNote.textContent = "Generating architecture package (can take 1–2 minutes)…";
+    try {
+      const res = await fetch("/api/architecture/run", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          problem,
+          apiKey,
+          baseUrl: els.archBaseUrl.value.trim(),
+          model: els.archModel.value.trim(),
+          options: { difficulty: "intermediate" },
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `architecture run failed (${res.status})`);
+      showArchitecturePackage(data);
+    } finally {
+      els.btnArchRun.disabled = false;
+    }
+  }
+
+  function openExcalidraw() {
+    const url = (excalidrawBoard && excalidrawBoard.openUrl) || "https://excalidraw.com/";
+    window.open(url, "_blank", "noopener,noreferrer");
+  }
+
+  function downloadExcalidraw() {
+    if (!excalidrawBoard || !excalidrawBoard.scene) return;
+    const blob = new Blob([JSON.stringify(excalidrawBoard.scene, null, 2)], {
+      type: "application/json;charset=utf-8",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = excalidrawBoard.fileName || "architecture-whiteboard.excalidraw";
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  els.btnDiagramPreview.addEventListener("click", () => {
+    previewDiagram().catch((err) => {
+      els.diagramNote.textContent = err.message;
+    });
+  });
+  els.btnDiagramOpen.addEventListener("click", openDiagramInPlantuml);
+  els.btnDiagramDownload.addEventListener("click", downloadDiagramPuml);
+  if (els.btnZoomFit) els.btnZoomFit.addEventListener("click", () => setDiagramZoom("fit"));
+  if (els.btnZoom100) els.btnZoom100.addEventListener("click", () => setDiagramZoom(1));
+  if (els.btnZoomIn) {
+    els.btnZoomIn.addEventListener("click", () => {
+      const base = diagramZoom === "fit" ? 1 : Number(diagramZoom) || 1;
+      setDiagramZoom(Math.min(3, Math.round((base + 0.25) * 100) / 100));
+    });
+  }
+  if (els.btnZoomOut) {
+    els.btnZoomOut.addEventListener("click", () => {
+      const base = diagramZoom === "fit" ? 1 : Number(diagramZoom) || 1;
+      setDiagramZoom(Math.max(0.4, Math.round((base - 0.25) * 100) / 100));
+    });
+  }
+  els.btnArchRun.addEventListener("click", () => {
+    runArchitecture().catch((err) => {
+      els.archNote.textContent = err.message;
+    });
+  });
+  els.btnExcalidrawOpen.addEventListener("click", openExcalidraw);
+  els.btnExcalidrawDownload.addEventListener("click", downloadExcalidraw);
+
+  els.navVscode.addEventListener("click", () => showPage("vscode"));
+  els.navArchitecture.addEventListener("click", () => showPage("architecture"));
+  window.addEventListener("hashchange", () => showPage(pageFromLocation()));
+
   els.speedDelay.addEventListener("input", scheduleSpeed);
   els.speedChunk.addEventListener("input", scheduleSpeed);
   els.optFailFirst.addEventListener("change", saveScripted);
@@ -654,6 +992,7 @@
   });
 
   (async () => {
+    showPage(pageFromLocation());
     restorePrompt();
     restoreSpeed();
     restoreScripted();

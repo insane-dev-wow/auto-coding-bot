@@ -16,101 +16,184 @@
         <span class="brand-mark" aria-hidden="true"></span>
         <div>
           <h1>Black Rabbit</h1>
-          <p class="tagline">Remote senior coding — live on the friend PC</p>
+          <p id="tagline" class="tagline">Remote senior coding — live on the friend PC</p>
         </div>
       </div>
-      <div class="meta-chip">
+      <div id="metaChip" class="meta-chip">
         <span>State <strong id="state">idle</strong></span>
         <span>Job <code id="jobId">—</code></span>
       </div>
     </header>
 
-    <section class="panel" aria-label="Connection">
-      <h2>Connection</h2>
-      <div class="grid two">
-        <label>
-          <span>Friend server</span>
-          <input id="server" type="url" value="http://127.0.0.1:8787" autocomplete="off" />
-        </label>
-        <label>
-          <span>Bearer token</span>
-          <input id="token" type="password" value="change-this-to-a-strong-secret" autocomplete="off" />
-        </label>
-      </div>
-      <div class="row">
-        <button type="button" id="btnHealth" class="ghost">Check health</button>
-        <span id="health" class="status muted">idle</span>
-      </div>
-    </section>
+    <nav class="app-nav" aria-label="Bot pages">
+      <button type="button" class="app-nav-tab active" data-page="vscode" id="navVscode">VS Code bot</button>
+      <button type="button" class="app-nav-tab" data-page="architecture" id="navArchitecture">System design</button>
+    </nav>
 
-    <section class="panel" aria-label="Prompt">
-      <div class="row between">
-        <h2>Prompt</h2>
-        <button type="button" id="btnLoadExample" class="ghost">Load example</button>
-      </div>
-      <p class="hint"><strong>Start</strong> begins a job. <strong>Send now</strong> steers mid-run. <strong>Ask</strong> explains code without editing. Files, setup, build, and tests run on the friend PC.</p>
-      <textarea id="promptText" spellcheck="true" rows="9" aria-label="Prompt" placeholder="What should the senior do on the friend PC?"></textarea>
-      <p id="promptNote" class="hint muted-line">Ready.</p>
-    </section>
-
-    <section class="panel" aria-label="Controls">
-      <div class="row wrap gap">
-        <button type="button" id="btnStart" class="primary">Start</button>
-        <button type="button" id="btnSendNow" class="secondary">Send now</button>
-        <button type="button" id="btnAsk" class="secondary">Ask</button>
-        <button type="button" id="btnPause" class="ghost" disabled>Pause</button>
-        <button type="button" id="btnResume" class="ghost" disabled>Resume</button>
-        <button type="button" id="btnCancel" class="ghost" disabled>Cancel</button>
-        <button type="button" id="btnClear" class="ghost">Clear log</button>
-      </div>
-      <div class="speed" aria-label="Speed">
-        <label class="speed-main">
-          <span>Typing speed <strong id="speedValue">96 ms / key</strong></span>
-          <input id="speedDelay" type="range" min="5" max="300" step="1" value="96" />
-          <span class="speed-scale"><em>faster</em><em>slower</em></span>
-        </label>
-        <label class="speed-chunk">
-          <span>Characters per keystroke</span>
-          <input id="speedChunk" type="number" min="1" max="200" step="1" value="1" />
-        </label>
-      </div>
-      <p id="speedNote" class="hint muted-line">Applies to the next job, and immediately to a running one.</p>
-      <div class="scripted" aria-label="Scripted steps">
-        <label class="check">
-          <input id="optFailFirst" type="checkbox" checked />
-          <span>Scripted first failure <em>— first build/test fails once, then the fix passes</em></span>
-        </label>
-        <label class="check">
-          <input id="optTypo" type="checkbox" checked />
-          <span>Typing slips <em>— about 5–6 mistypes per 10 lines, fixed at once; about 1 typo per 10 lines and 1 syntax error per 20 lines left until the read-back before build</em></span>
-        </label>
-      </div>
-      <p id="scriptedNote" class="hint muted-line">These apply to the next job you start.</p>
-    </section>
-
-    <section class="panel feed-panel" aria-label="Live narration">
-      <div class="row between">
-        <h2>Live narration</h2>
-        <div class="row gap-sm">
-          <button type="button" id="btnCopyNarration" class="ghost" title="Copy current narration">Copy</button>
-          <div class="lang-hint"><span class="pill">EN</span><span class="pill soft">FR</span></div>
+    <!-- ========== Page: VS Code bot ========== -->
+    <div id="pageVscode" class="page" data-page="vscode">
+      <section class="panel" aria-label="Connection">
+        <h2>Connection</h2>
+        <p class="hint muted-line">Talks to the friend PC VS Code extension (listener :8787).</p>
+        <div class="grid two">
+          <label>
+            <span>Friend server</span>
+            <input id="server" type="url" value="http://127.0.0.1:8787" autocomplete="off" />
+          </label>
+          <label>
+            <span>Bearer token</span>
+            <input id="token" type="password" value="change-this-to-a-strong-secret" autocomplete="off" />
+          </label>
         </div>
-      </div>
-      <p class="hint muted-line">The previous step and the one happening now, in the order the work happens.</p>
-      <div id="feed" class="feed-list" role="log" aria-live="polite"></div>
-    </section>
-
-    <section class="panel solution-panel" aria-label="Solution">
-      <div class="row between">
-        <h2>Solution</h2>
-        <div class="row gap-sm">
-          <button type="button" id="btnCopySolution" class="primary" disabled>Copy solution</button>
+        <div class="row">
+          <button type="button" id="btnHealth" class="ghost">Check health</button>
+          <span id="health" class="status muted">idle</span>
         </div>
-      </div>
-      <p id="solutionNote" class="hint muted-line">The precise solution for the current problem appears here before typing starts.</p>
-      <div id="solutionTabs" class="tabs" hidden></div>
-      <pre id="solutionCode" class="solution-code" hidden></pre>
-    </section>
+      </section>
+
+      <section class="panel" aria-label="Prompt">
+        <div class="row between">
+          <h2>Prompt</h2>
+          <button type="button" id="btnLoadExample" class="ghost">Load example</button>
+        </div>
+        <p class="hint"><strong>Start</strong> begins a job. <strong>Send now</strong> steers mid-run. <strong>Ask</strong> explains code without editing. Files, setup, build, and tests run on the friend PC.</p>
+        <textarea id="promptText" spellcheck="true" rows="9" aria-label="Prompt" placeholder="What should the senior do on the friend PC?"></textarea>
+        <p id="promptNote" class="hint muted-line">Ready.</p>
+      </section>
+
+      <section class="panel" aria-label="Controls">
+        <div class="row wrap gap">
+          <button type="button" id="btnStart" class="primary">Start</button>
+          <button type="button" id="btnSendNow" class="secondary">Send now</button>
+          <button type="button" id="btnAsk" class="secondary">Ask</button>
+          <button type="button" id="btnPause" class="ghost" disabled>Pause</button>
+          <button type="button" id="btnResume" class="ghost" disabled>Resume</button>
+          <button type="button" id="btnCancel" class="ghost" disabled>Cancel</button>
+          <button type="button" id="btnClear" class="ghost">Clear log</button>
+        </div>
+        <div class="speed" aria-label="Speed">
+          <label class="speed-main">
+            <span>Typing speed <strong id="speedValue">96 ms / key</strong></span>
+            <input id="speedDelay" type="range" min="5" max="300" step="1" value="96" />
+            <span class="speed-scale"><em>faster</em><em>slower</em></span>
+          </label>
+          <label class="speed-chunk">
+            <span>Characters per keystroke</span>
+            <input id="speedChunk" type="number" min="1" max="200" step="1" value="1" />
+          </label>
+        </div>
+        <p id="speedNote" class="hint muted-line">Applies to the next job, and immediately to a running one.</p>
+        <div class="scripted" aria-label="Scripted steps">
+          <label class="check">
+            <input id="optFailFirst" type="checkbox" checked />
+            <span>Scripted first failure <em>— first build/test fails once, then the fix passes</em></span>
+          </label>
+          <label class="check">
+            <input id="optTypo" type="checkbox" checked />
+            <span>Typing slips <em>— about 5–6 mistypes per 10 lines, fixed at once; about 1 typo per 10 lines and 1 syntax error per 20 lines left until the read-back before build</em></span>
+          </label>
+        </div>
+        <p id="scriptedNote" class="hint muted-line">These apply to the next job you start.</p>
+      </section>
+
+      <section class="panel feed-panel" aria-label="Live narration">
+        <div class="row between">
+          <h2>Live narration</h2>
+          <div class="row gap-sm">
+            <button type="button" id="btnCopyNarration" class="ghost" title="Copy current narration">Copy</button>
+            <div class="lang-hint"><span class="pill">EN</span><span class="pill soft">FR</span></div>
+          </div>
+        </div>
+        <p class="hint muted-line">The previous step and the one happening now, in the order the work happens.</p>
+        <div id="feed" class="feed-list" role="log" aria-live="polite"></div>
+      </section>
+
+      <section class="panel solution-panel" aria-label="Solution">
+        <div class="row between">
+          <h2>Solution</h2>
+          <div class="row gap-sm">
+            <button type="button" id="btnCopySolution" class="primary" disabled>Copy solution</button>
+          </div>
+        </div>
+        <p id="solutionNote" class="hint muted-line">The precise solution for the current problem appears here before typing starts.</p>
+        <div id="solutionTabs" class="tabs" hidden></div>
+        <pre id="solutionCode" class="solution-code" hidden></pre>
+      </section>
+    </div>
+
+    <!-- ========== Page: System design interview ========== -->
+    <div id="pageArchitecture" class="page" data-page="architecture" hidden>
+      <section class="panel" aria-label="System design interview">
+        <h2>System design interview</h2>
+        <p class="hint muted-line">
+          Three-window workflow: LLM assistant → <strong>PlantUML</strong> → <strong>Excalidraw</strong>.
+          No friend PC needed. The API key is used for this request only and is not stored.
+        </p>
+
+        <div class="grid two">
+          <label>
+            <span>LLM base URL</span>
+            <input id="archBaseUrl" type="url" value="https://api.anthropic.com/v1" autocomplete="off" />
+          </label>
+          <label>
+            <span>Model</span>
+            <input id="archModel" type="text" value="claude-opus-5-5" autocomplete="off" />
+          </label>
+        </div>
+        <label class="diagram-source-label">
+          <span>LLM API key (session only)</span>
+          <input id="archApiKey" type="password" autocomplete="off" placeholder="sk-ant-… / nvapi-…" />
+        </label>
+        <label class="diagram-source-label">
+          <span>Design problem</span>
+          <textarea id="archProblem" spellcheck="true" rows="5" aria-label="System design problem" placeholder="Paste a system design interview problem…"></textarea>
+        </label>
+        <div class="row wrap gap">
+          <button type="button" id="btnArchRun" class="primary">Generate package</button>
+          <button type="button" id="btnExcalidrawOpen" class="secondary">Open Excalidraw</button>
+          <button type="button" id="btnExcalidrawDownload" class="ghost" disabled>Download .excalidraw</button>
+        </div>
+        <p id="archNote" class="hint muted-line">A simple UML sample loads below with no LLM. Use Generate package only when you want a full LLM run.</p>
+        <div id="archTabs" class="tabs" hidden></div>
+        <pre id="archNarration" class="solution-code" hidden></pre>
+      </section>
+
+      <section class="panel diagram-panel" aria-label="UML diagrams">
+        <div class="row between wrap gap">
+          <h2>UML diagrams</h2>
+          <div class="row gap-sm wrap">
+            <button type="button" id="btnDiagramPreview" class="secondary">Preview</button>
+            <button type="button" id="btnDiagramOpen" class="primary" disabled>Open in PlantUML</button>
+            <button type="button" id="btnDiagramDownload" class="ghost" disabled>Download .puml</button>
+          </div>
+        </div>
+        <p class="hint muted-line">A simple sample diagram loads automatically (no LLM). Use zoom, or Open in PlantUML.</p>
+        <div id="diagramKindTabs" class="tabs" hidden></div>
+        <p id="diagramNote" class="hint muted-line">Generate a package above, or paste PlantUML and Preview.</p>
+
+        <div class="diagram-toolbar" id="diagramToolbar" hidden>
+          <span class="field-label">Zoom</span>
+          <button type="button" id="btnZoomOut" class="ghost" title="Zoom out">−</button>
+          <button type="button" id="btnZoomFit" class="ghost">Fit</button>
+          <button type="button" id="btnZoom100" class="ghost">100%</button>
+          <button type="button" id="btnZoomIn" class="ghost" title="Zoom in">+</button>
+          <span id="diagramZoomLabel" class="diagram-zoom-label">Fit</span>
+        </div>
+
+        <div id="diagramPreviewWrap" class="diagram-stage" hidden>
+          <div class="diagram-stage-inner" id="diagramStageInner">
+            <img id="diagramPreview" alt="Rendered PlantUML diagram" />
+          </div>
+        </div>
+
+        <details class="diagram-source-details">
+          <summary>PlantUML source</summary>
+          <label class="diagram-source-label">
+            <textarea id="diagramSource" spellcheck="false" rows="8" aria-label="PlantUML source" placeholder="@startuml&#10;...&#10;@enduml"></textarea>
+          </label>
+        </details>
+      </section>
+    </div>
   </div>
   <script src="./app.js"></script>
 </body>

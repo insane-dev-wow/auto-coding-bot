@@ -2,6 +2,13 @@
   "name": "@remote-typist/architecture-bot",
   "version": "0.1.0",
   "private": true,
-  "description": "Friend runtime stub: distributed architecture integration bot (not implemented yet)",
-  "main": "index.js"
+  "description": "System design interview bot: architecture analysis, PlantUML, narration (scaffold; not implemented)",
+  "main": "index.js",
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "@remote-typist/code-generator": "0.1.0",
+    "@remote-typist/core": "0.1.0"
+  }
 }

@@ -33,6 +33,58 @@ html, body {
   padding: 2rem 1.25rem 3.5rem;
   display: grid;
   gap: 1rem;
+  transition: max-width 0.2s ease;
+}
+
+.shell.shell-wide {
+  max-width: min(1200px, 96vw);
+}
+
+.app-nav {
+  display: flex;
+  gap: 0.4rem;
+  padding: 0.25rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--bg-soft);
+}
+
+.app-nav-tab {
+  flex: 1;
+  border: 0;
+  border-radius: 8px;
+  padding: 0.65rem 0.9rem;
+  font: inherit;
+  font-weight: 600;
+  font-size: 0.95rem;
+  color: var(--ink-soft);
+  background: transparent;
+  cursor: pointer;
+}
+
+.app-nav-tab:hover {
+  color: var(--blue-deep);
+  background: rgba(26, 86, 219, 0.06);
+}
+
+.app-nav-tab.active {
+  color: #fff;
+  background: var(--blue);
+}
+
+.page {
+  display: grid;
+  gap: 1rem;
+}
+
+.page[hidden] {
+  display: none !important;
+}
+
+.field-label {
+  font-size: 0.85rem;
+  font-weight: 560;
+  color: var(--ink-soft);
 }
 
 .hero {
@@ -384,6 +436,121 @@ input[type="range"] {
   overflow: auto;
   max-height: 420px;
   white-space: pre;
+}
+
+.diagram-source-label {
+  display: grid;
+  gap: 0.35rem;
+  margin-top: 0.5rem;
+}
+
+.diagram-source-label > span {
+  font-size: 0.85rem;
+  font-weight: 560;
+  color: var(--ink-soft);
+}
+
+#diagramSource {
+  width: 100%;
+  resize: vertical;
+  min-height: 140px;
+  padding: 0.75rem 0.85rem;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font-family: var(--mono);
+  font-size: 0.8rem;
+  line-height: 1.4;
+  color: var(--ink);
+  background: var(--bg);
+}
+
+.diagram-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+  margin: 0.5rem 0 0.65rem;
+}
+
+.diagram-toolbar .ghost {
+  min-width: 2.25rem;
+  padding: 0.35rem 0.55rem;
+}
+
+.diagram-zoom-label {
+  margin-left: 0.35rem;
+  font-size: 0.82rem;
+  font-weight: 560;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.diagram-stage {
+  margin: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background:
+    linear-gradient(90deg, rgba(11, 31, 68, 0.04) 1px, transparent 1px) 0 0 / 24px 24px,
+    linear-gradient(rgba(11, 31, 68, 0.04) 1px, transparent 1px) 0 0 / 24px 24px,
+    #f7f9fc;
+  overflow: auto;
+  width: 100%;
+  min-height: min(70vh, 640px);
+  max-height: min(80vh, 900px);
+  -webkit-overflow-scrolling: touch;
+}
+
+.diagram-stage-inner {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 100%;
+  min-height: min(70vh, 640px);
+  padding: 1.5rem;
+  box-sizing: border-box;
+}
+
+.diagram-stage img {
+  display: block;
+  width: auto;
+  height: auto;
+  max-width: none;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 1.25rem;
+  box-shadow: 0 8px 24px rgba(11, 31, 68, 0.08);
+  image-rendering: auto;
+}
+
+.diagram-stage.mode-fit img {
+  width: auto !important;
+  max-width: calc(100% - 0.5rem);
+  height: auto !important;
+}
+
+.diagram-source-details {
+  margin-top: 0.85rem;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 0.55rem 0.75rem 0.75rem;
+  background: var(--bg-soft);
+}
+
+.diagram-source-details > summary {
+  cursor: pointer;
+  font-weight: 600;
+  font-size: 0.9rem;
+  color: var(--ink-soft);
+  list-style: none;
+}
+
+.diagram-source-details > summary::-webkit-details-marker {
+  display: none;
+}
+
+.diagram-panel {
+  overflow: visible;
 }
 
 #state.state-running,

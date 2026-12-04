@@ -17,6 +17,12 @@ const http = require("http");
 const fs = require("fs");
 const path = require("path");
 const { PORTS } = require("@remote-typist/core");
+const {
+  plantumlViewLinks,
+  SAMPLE_HIGH_LEVEL,
+  runPipeline,
+  EXCALIDRAW_URL,
+} = require("@remote-typist/architecture-bot");
 const { narratePair } = require("./narration");
 
 const DEFAULT_PORT = Number(process.env.UI_PORT || PORTS.operatorUi);
@@ -138,6 +144,43 @@ function createRequestHandler(port) {
 
       if (url.pathname === "/api/example-job" && req.method === "GET") {
         return json(res, 200, JSON.parse(fs.readFileSync(EXAMPLE_JOB, "utf8")));
+      }
+
+      // Architecture diagrams: encode PlantUML so the operator can view/open in tools.
+      if (url.pathname === "/api/diagrams/plantuml/sample" && req.method === "GET") {
+        return json(res, 200, plantumlViewLinks(SAMPLE_HIGH_LEVEL));
+      }
+      if (url.pathname === "/api/diagrams/plantuml" && req.method === "POST") {
+        const body = await readJson(req);
+        const source = typeof body.source === "string" ? body.source : "";
+        if (!source.trim()) return json(res, 400, { error: "source required" });
+        try {
+          return json(res, 200, plantumlViewLinks(source, { server: body.server }));
+        } catch (err) {
+          return json(res, 400, { error: String(err.message || err) });
+        }
+      }
+
+      // System design interview assist (LLM → PlantUML views → Excalidraw).
+      // apiKey is used for this request only and is not written to disk.
+      if (url.pathname === "/api/architecture/run" && req.method === "POST") {
+        const body = await readJson(req);
+        const problem = typeof body.problem === "string" ? body.problem.trim() : "";
+        const apiKey = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
+        if (!problem) return json(res, 400, { error: "problem required" });
+        if (!apiKey) return json(res, 400, { error: "apiKey required" });
+        const result = await runPipeline({
+          problem,
+          apiKey,
+          baseUrl: body.baseUrl,
+          model: body.model,
+          options: body.options && typeof body.options === "object" ? body.options : {},
+        });
+        if (result.error) return json(res, 502, result);
+        return json(res, 200, { ...result, excalidrawOpenUrl: EXCALIDRAW_URL });
+      }
+      if (url.pathname === "/api/architecture/excalidraw" && req.method === "GET") {
+        return json(res, 200, { openUrl: EXCALIDRAW_URL });
       }
 
       if (url.pathname === "/api/proxy/health" && req.method === "POST") {

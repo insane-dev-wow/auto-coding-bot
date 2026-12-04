@@ -14,6 +14,7 @@ This folder holds **architecture and module docs**. When you add or change a pac
 | [code-generator.md](./code-generator.md) | Shared LLM plan module for vscode + chrome |
 | [operator.md](./operator.md) | Shared UI server, web vs Electron desktop |
 | [runtimes.md](./runtimes.md) | Friend runtimes (`vscode-bot` active; others stubs) |
+| [architecture-bot.md](./architecture-bot.md) | System design interview bot workflow (UML + narration) |
 
 ## Conventions
 

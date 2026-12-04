@@ -105,7 +105,7 @@ Detailed docs: [`docs/architecture.md`](docs/architecture.md), [`docs/protocol.m
 | `runtimes/vscode-bot/human-input.js` | OS mouse backends + `planPath` |
 | `runtimes/chrome-bot/` | Chrome bot stub (uses code-generator; actuators later) |
 | `runtimes/review-bot/` | Review bot empty stub |
-| `runtimes/architecture-bot/` | Architecture bot empty stub |
+| `runtimes/architecture-bot/` | System design interview assist (LLM → PlantUML → Excalidraw; docs/architecture-bot.md) |
 | `local-sender/ui-server.js` + `ui/` | Shared operator UI + proxy + Live narration |
 | `local-sender/desktop/` | Electron shell over the same ui-server |
 | `local-sender/sender.js` | CLI sender |
