@@ -27,6 +27,7 @@
 
     <nav class="app-nav" aria-label="Bot pages">
       <button type="button" class="app-nav-tab active" data-page="vscode" id="navVscode">VS Code bot</button>
+      <button type="button" class="app-nav-tab" data-page="review" id="navReview">Review</button>
       <button type="button" class="app-nav-tab" data-page="architecture" id="navArchitecture">System design</button>
     </nav>
 
@@ -118,6 +119,33 @@
         <p id="solutionNote" class="hint muted-line">The precise solution for the current problem appears here before typing starts.</p>
         <div id="solutionTabs" class="tabs" hidden></div>
         <pre id="solutionCode" class="solution-code" hidden></pre>
+      </section>
+    </div>
+
+    <!-- ========== Page: Review explanations ========== -->
+    <div id="pageReview" class="page" data-page="review" hidden>
+      <section class="panel" aria-label="Review languages">
+        <h2>Review explanations</h2>
+        <p class="hint muted-line">
+          Streams from <code>github-review</code> / <code>pad-review</code> jobs. Unselected languages stay stored; re-selecting shows them without regenerating.
+        </p>
+        <div class="row wrap gap" id="reviewLangSelector" role="group" aria-label="Languages">
+          <label class="check"><input type="checkbox" data-lang="ko" checked /> <span>한국어</span></label>
+          <label class="check"><input type="checkbox" data-lang="en" checked /> <span>English</span></label>
+          <label class="check"><input type="checkbox" data-lang="fr" checked /> <span>Français</span></label>
+        </div>
+      </section>
+      <section class="panel feed-panel" aria-label="Review feed">
+        <div class="row between">
+          <h2>Accumulated review</h2>
+          <div class="row gap-sm">
+            <button type="button" id="btnCopyReviewKo" class="ghost" data-copy-lang="ko">Copy 한국어</button>
+            <button type="button" id="btnCopyReviewEn" class="ghost" data-copy-lang="en">Copy English</button>
+            <button type="button" id="btnCopyReviewFr" class="ghost" data-copy-lang="fr">Copy Français</button>
+            <button type="button" id="btnClearReview" class="ghost">Clear</button>
+          </div>
+        </div>
+        <div id="reviewFeed" class="feed-list review-feed" role="log" aria-live="polite"></div>
       </section>
     </div>
 

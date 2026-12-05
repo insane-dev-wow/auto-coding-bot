@@ -66,6 +66,7 @@ Top **navigator tabs** separate the two operator surfaces:
 | Tab | URL hash | Purpose |
 |---|---|---|
 | **VS Code bot** | `#vscode` | Friend PC coding: Prompt, Start / Send now / Pause / Resume / Cancel / Ask, Live EN+FR narration |
+| **Review** | `#review` | Review explanation pane: KO/EN/FR selector, per-language Copy, accumulated stream |
 | **System design** | `#architecture` | Interview assist: LLM package → PlantUML → Excalidraw (no friend PC) |
 
 ### VS Code bot tab

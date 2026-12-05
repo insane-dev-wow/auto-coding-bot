@@ -38,6 +38,19 @@ html, body {
   transition: max-width 0.2s ease;
 }
 
+.review-feed .review-lang-card {
+  display: grid;
+  gap: 0.5rem;
+}
+
+.review-feed .review-body {
+  margin: 0;
+  white-space: pre-wrap;
+  font-family: var(--mono);
+  font-size: 0.92rem;
+  line-height: 1.45;
+}
+
 .shell.shell-wide {
   max-width: min(1200px, 96vw);
 }

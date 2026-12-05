@@ -10,11 +10,21 @@
       tagline: "Remote senior coding — live on the friend PC",
       title: "Black Rabbit — VS Code bot",
     },
+    review: {
+      tagline: "Live review walkthrough — explanations in KO / EN / FR",
+      title: "Black Rabbit — Review",
+    },
     architecture: {
       tagline: "System design interview — LLM, PlantUML, Excalidraw",
       title: "Black Rabbit — System design",
     },
   };
+
+  const REVIEW_LANGS = ["ko", "en", "fr"];
+  /** @type {Record<string, string>} accumulated review text per language */
+  const reviewText = { ko: "", en: "", fr: "" };
+  /** @type {Set<string>} */
+  let reviewLangVisible = new Set(REVIEW_LANGS);
 
   const DEFAULT_OPTIONS = {
     typingDelayMs: 96,
@@ -84,9 +94,17 @@
     tagline: $("tagline"),
     metaChip: $("metaChip"),
     navVscode: $("navVscode"),
+    navReview: $("navReview"),
     navArchitecture: $("navArchitecture"),
     pageVscode: $("pageVscode"),
+    pageReview: $("pageReview"),
     pageArchitecture: $("pageArchitecture"),
+    reviewFeed: $("reviewFeed"),
+    reviewLangSelector: $("reviewLangSelector"),
+    btnClearReview: $("btnClearReview"),
+    btnCopyReviewKo: $("btnCopyReviewKo"),
+    btnCopyReviewEn: $("btnCopyReviewEn"),
+    btnCopyReviewFr: $("btnCopyReviewFr"),
   };
 
   let architectureSampleLoaded = false;
@@ -114,16 +132,19 @@
   }
 
   function showPage(page) {
-    const next = page === "architecture" ? "architecture" : "vscode";
+    const next = page === "architecture" || page === "review" ? page : "vscode";
     const copy = PAGE_COPY[next];
     els.pageVscode.hidden = next !== "vscode";
+    if (els.pageReview) els.pageReview.hidden = next !== "review";
     els.pageArchitecture.hidden = next !== "architecture";
     els.navVscode.classList.toggle("active", next === "vscode");
+    if (els.navReview) els.navReview.classList.toggle("active", next === "review");
     els.navArchitecture.classList.toggle("active", next === "architecture");
     els.navVscode.setAttribute("aria-current", next === "vscode" ? "page" : "false");
+    if (els.navReview) els.navReview.setAttribute("aria-current", next === "review" ? "page" : "false");
     els.navArchitecture.setAttribute("aria-current", next === "architecture" ? "page" : "false");
-    els.metaChip.hidden = next !== "vscode";
-    if (els.shell) els.shell.classList.toggle("shell-wide", next === "architecture");
+    els.metaChip.hidden = next === "architecture";
+    if (els.shell) els.shell.classList.toggle("shell-wide", next === "architecture" || next === "review");
     if (els.tagline) els.tagline.textContent = copy.tagline;
     document.title = copy.title;
     try { localStorage.setItem(PAGE_KEY, next); } catch (_) { /* ignore */ }
@@ -179,12 +200,73 @@
 
   function pageFromLocation() {
     const hash = (location.hash || "").replace(/^#/, "");
-    if (hash === "architecture" || hash === "vscode") return hash;
+    if (hash === "architecture" || hash === "vscode" || hash === "review") return hash;
     try {
       const saved = localStorage.getItem(PAGE_KEY);
-      if (saved === "architecture" || saved === "vscode") return saved;
+      if (saved === "architecture" || saved === "vscode" || saved === "review") return saved;
     } catch (_) { /* ignore */ }
     return "vscode";
+  }
+
+  function selectedReviewLangs() {
+    const boxes = els.reviewLangSelector
+      ? [...els.reviewLangSelector.querySelectorAll("input[data-lang]")]
+      : [];
+    const set = new Set(
+      boxes.filter((box) => box.checked).map((box) => box.getAttribute("data-lang"))
+    );
+    return set.size ? set : new Set(REVIEW_LANGS);
+  }
+
+  function renderReviewFeed() {
+    if (!els.reviewFeed) return;
+    reviewLangVisible = selectedReviewLangs();
+    els.reviewFeed.innerHTML = "";
+    for (const lang of REVIEW_LANGS) {
+      if (!reviewLangVisible.has(lang)) continue;
+      const text = reviewText[lang];
+      if (!text) continue;
+      const card = document.createElement("article");
+      card.className = "card review-lang-card";
+      card.dataset.lang = lang;
+      const title = lang === "ko" ? "한국어" : lang === "fr" ? "Français" : "English";
+      card.innerHTML = `<header><strong>${title}</strong></header><pre class="review-body"></pre>`;
+      card.querySelector(".review-body").textContent = text;
+      els.reviewFeed.appendChild(card);
+    }
+  }
+
+  function appendReviewDelta(selectionId, text) {
+    if (!text || typeof text !== "object") return;
+    for (const lang of REVIEW_LANGS) {
+      if (typeof text[lang] === "string" && text[lang]) {
+        reviewText[lang] += text[lang];
+      }
+    }
+    renderReviewFeed();
+    if (selectionId && els.reviewFeed) {
+      const note = document.createElement("p");
+      note.className = "hint muted-line";
+      note.textContent = `Selection ${selectionId}`;
+      // Avoid flooding: only mark when a language block is empty start — skip.
+    }
+  }
+
+  function clearReviewFeed() {
+    reviewText.ko = "";
+    reviewText.en = "";
+    reviewText.fr = "";
+    renderReviewFeed();
+  }
+
+  async function copyReviewLang(lang) {
+    const text = reviewText[lang] || "";
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch (_) {
+      alert("Could not copy to clipboard.");
+    }
   }
 
   function syncButtons() {
@@ -636,6 +718,12 @@
     if (event.type === "solution") {
       showSolution(event.files || [], event.summary || "");
     }
+    if (event.type === "review.explanation.delta") {
+      // Review prose accumulates in the Review pane, not the VS Code narration cards.
+      appendReviewDelta(event.selectionId, event.text);
+    } else {
+      queueNarration(event);
+    }
     if (event.type === "job.paused") {
       paused = true;
       setState("paused");
@@ -646,7 +734,6 @@
       setState("running");
       syncButtons();
     }
-    queueNarration(event);
     if (event.type === "job.done") {
       running = false;
       paused = false;
@@ -1014,8 +1101,17 @@
   els.btnExcalidrawDownload.addEventListener("click", downloadExcalidraw);
 
   els.navVscode.addEventListener("click", () => showPage("vscode"));
+  if (els.navReview) els.navReview.addEventListener("click", () => showPage("review"));
   els.navArchitecture.addEventListener("click", () => showPage("architecture"));
   window.addEventListener("hashchange", () => showPage(pageFromLocation()));
+
+  if (els.reviewLangSelector) {
+    els.reviewLangSelector.addEventListener("change", () => renderReviewFeed());
+  }
+  if (els.btnClearReview) els.btnClearReview.addEventListener("click", () => clearReviewFeed());
+  if (els.btnCopyReviewKo) els.btnCopyReviewKo.addEventListener("click", () => copyReviewLang("ko"));
+  if (els.btnCopyReviewEn) els.btnCopyReviewEn.addEventListener("click", () => copyReviewLang("en"));
+  if (els.btnCopyReviewFr) els.btnCopyReviewFr.addEventListener("click", () => copyReviewLang("fr"));
 
   els.speedDelay.addEventListener("input", scheduleSpeed);
   els.speedChunk.addEventListener("input", scheduleSpeed);
