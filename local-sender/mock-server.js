@@ -15,6 +15,7 @@
  */
 
 const http = require("http");
+const { validateJob } = require("@remote-typist/core");
 
 const PORT = Number(process.env.PORT || 8788);
 const TOKEN = process.env.TOKEN || "test-token";
@@ -214,13 +215,55 @@ const server = http.createServer(async (req, res) => {
     return json(res, 401, { error: "invalid bearer token" });
   }
 
+  if (url.pathname === "/api/observe" && req.method === "POST") {
+    const body = JSON.parse(await readBody(req) || "{}");
+    const kind = body.kind || "vscode-coding";
+    if (kind === "vscode-coding") {
+      return json(res, 200, {
+        kind,
+        repoRoot: "/mock/repo",
+        tree: ["src/calc.js", "package.json"],
+        files: {
+          "src/calc.js": "export function add(a, b) {\n  return a + b;\n}\n",
+          "package.json": "{\n  \"name\": \"mock\"\n}\n",
+        },
+      });
+    }
+    return json(res, 200, {
+      kind,
+      surface: "browser",
+      fileName: "src/slugify.js",
+      lines: [
+        { line: 1, text: "export function slugify(value) {", top: 120 },
+        { line: 2, text: "  return String(value || \"\");", top: 140 },
+        { line: 3, text: "}", top: 160 },
+      ],
+      scrollY: 0,
+    });
+  }
+
   if (url.pathname === "/api/job" && req.method === "POST") {
     const body = JSON.parse(await readBody(req));
-    if (!body.problem) return json(res, 400, { error: "problem is required" });
+    const check = validateJob(body, { requirePlanForArchitecture: false });
+    if (!check.ok) return json(res, 400, { error: check.error, message: check.message });
+    const job = check.job;
+    if (!job.problem && !job.prompt) return json(res, 400, { error: "problem is required" });
+    for (const [id, record] of jobs) {
+      if (record.status !== "success" && record.status !== "failed") {
+        return json(res, 409, { error: "job already running", jobId: id });
+      }
+    }
     const jobId = `mock-${Date.now()}`;
-    jobs.set(jobId, { status: "queued", events: [], problem: body.problem });
-    json(res, 202, { jobId, status: "queued" });
-    script(jobId, body).catch((err) => {
+    jobs.set(jobId, {
+      status: "queued",
+      events: [],
+      problem: job.problem || job.prompt,
+      kind: job.kind,
+      plan: job.plan,
+      guidelines: { active: "", history: [] },
+    });
+    json(res, 202, { jobId, status: "queued", kind: job.kind });
+    script(jobId, job).catch((err) => {
       publish(jobId, { type: "error", message: String(err) });
       publish(jobId, { type: "job.done", status: "failed", summary: String(err) });
     });
@@ -335,6 +378,39 @@ const server = http.createServer(async (req, res) => {
     record.options = Object.assign({ typingDelayMs: 96, chunkChars: 1 }, record.options, applied);
     publish(jobId, Object.assign({ type: "options.updated" }, record.options));
     return json(res, 200, { jobId, status: "options-updated", options: record.options });
+  }
+
+  const guidelineMatch = url.pathname.match(/^\/api\/job\/([^/]+)\/guideline$/);
+  if (guidelineMatch && req.method === "POST") {
+    const jobId = guidelineMatch[1];
+    const record = jobs.get(jobId);
+    if (!record) return json(res, 404, { error: "unknown job" });
+    const body = JSON.parse(await readBody(req) || "{}");
+    const text = typeof body.text === "string" ? body.text : "";
+    const mode = body.mode === "replace" ? "replace" : "append";
+    if (!record.guidelines) record.guidelines = { active: "", history: [] };
+    if (mode === "replace") {
+      if (record.guidelines.active) {
+        record.guidelines.history.push({
+          text: record.guidelines.active,
+          at: new Date().toISOString(),
+          superseded: true,
+        });
+      }
+      record.guidelines.active = text;
+      publish(jobId, { type: "guideline.replaced" });
+    } else {
+      record.guidelines.active = record.guidelines.active
+        ? `${record.guidelines.active}\n${text}`
+        : text;
+      record.guidelines.history.push({
+        text,
+        at: new Date().toISOString(),
+        append: true,
+      });
+      publish(jobId, { type: "guideline.appended" });
+    }
+    return json(res, 200, { jobId, guidelines: record.guidelines });
   }
 
   const pauseMatch = url.pathname.match(/^\/api\/job\/([^/]+)\/pause$/);

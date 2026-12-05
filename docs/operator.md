@@ -42,6 +42,23 @@ const { url } = await startUiServer();
 await stopUiServer();
 ```
 
+## Operator control door
+
+Planner-facing API on the operator UI server (`local-sender/control-door.js`). Friend bearer token comes from `local-sender/.env` (`REMOTE_TYPIST_TOKEN`), never from chat.
+
+| Method | Path | Role |
+|---|---|---|
+| `POST` | `/api/control/observe` | Repo tree / visible code for planning |
+| `POST` | `/api/control/start` | Validate envelope; `architecture` local, others → friend |
+| `POST` | `/api/control/steer` | Steer running friend job (prompt and/or plan) |
+| `POST` | `/api/control/pause` | Pause |
+| `POST` | `/api/control/resume` | Resume |
+| `POST` | `/api/control/cancel` | Cancel |
+| `POST` | `/api/control/guideline` | `{ mode: "replace"\|"append", text }` for review jobs |
+| `GET` | `/api/control/status` | Current kind, step, last event |
+
+`chat-bridge.js` flags: `--kind`, `--plan-file`, `--observe`, `--guideline-replace`, `--guideline-append`, optional `--control-url`.
+
 ## Control UX (must keep)
 
 Top **navigator tabs** separate the two operator surfaces:

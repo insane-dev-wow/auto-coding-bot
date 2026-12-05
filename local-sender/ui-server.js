@@ -24,6 +24,9 @@ const {
   EXCALIDRAW_URL,
 } = require("@remote-typist/architecture-bot");
 const { narratePair } = require("./narration");
+const { createControlDoor } = require("./control-door");
+
+const controlDoor = createControlDoor();
 
 const DEFAULT_PORT = Number(process.env.UI_PORT || PORTS.operatorUi);
 const UI_DIR = path.join(__dirname, "ui");
@@ -246,9 +249,54 @@ function createRequestHandler(port) {
         const body = await readJson(req);
         const friend = String(body.server || "").replace(/\/$/, "");
         if (!friend || !body.token) return json(res, 400, { error: "server and token required" });
-        if (!body.job || !body.job.problem) return json(res, 400, { error: "job.problem required" });
-        const proxied = await proxyJson(`${friend}/api/job`, body.token, "POST", body.job);
+        const job = body.job || {};
+        const prompt = typeof job.prompt === "string" ? job.prompt : job.problem;
+        if (!job || (typeof prompt !== "string" || !prompt)) {
+          return json(res, 400, { error: "job.problem or job.prompt required" });
+        }
+        const proxied = await proxyJson(`${friend}/api/job`, body.token, "POST", job);
         return json(res, proxied.status, proxied.data);
+      }
+
+      // Operator control door (planner + UI). Token comes from local-sender/.env.
+      if (url.pathname === "/api/control/observe" && req.method === "POST") {
+        const body = await readJson(req);
+        const result = await controlDoor.observe(body);
+        return json(res, result.status, result.data);
+      }
+      if (url.pathname === "/api/control/start" && req.method === "POST") {
+        const body = await readJson(req);
+        const result = await controlDoor.start(body);
+        return json(res, result.status, result.data);
+      }
+      if (url.pathname === "/api/control/steer" && req.method === "POST") {
+        const body = await readJson(req);
+        const result = await controlDoor.steer(body);
+        return json(res, result.status, result.data);
+      }
+      if (url.pathname === "/api/control/pause" && req.method === "POST") {
+        const body = await readJson(req);
+        const result = await controlDoor.pause(body);
+        return json(res, result.status, result.data);
+      }
+      if (url.pathname === "/api/control/resume" && req.method === "POST") {
+        const body = await readJson(req);
+        const result = await controlDoor.resume(body);
+        return json(res, result.status, result.data);
+      }
+      if (url.pathname === "/api/control/cancel" && req.method === "POST") {
+        const body = await readJson(req);
+        const result = await controlDoor.cancel(body);
+        return json(res, result.status, result.data);
+      }
+      if (url.pathname === "/api/control/guideline" && req.method === "POST") {
+        const body = await readJson(req);
+        const result = await controlDoor.guideline(body);
+        return json(res, result.status, result.data);
+      }
+      if (url.pathname === "/api/control/status" && req.method === "GET") {
+        const result = controlDoor.status();
+        return json(res, result.status, result.data);
       }
 
       const problemProxy = url.pathname.match(/^\/api\/proxy\/job\/([^/]+)\/problem$/);

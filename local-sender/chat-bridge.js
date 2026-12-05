@@ -6,9 +6,18 @@
  * Start a new job:
  *   node chat-bridge.js --server http://127.0.0.1:8787 --token SECRET --problem "..."
  *   node chat-bridge.js --server http://127.0.0.1:8787 --token SECRET --problem-file ./p.md
+ *   node chat-bridge.js --kind vscode-coding --plan-file ./plan.json --problem "..."
+ *
+ * Observe before planning:
+ *   node chat-bridge.js --observe --kind vscode-coding
+ *   (uses operator UI control door when --control-url is set; otherwise friend /api/observe)
  *
  * Steer a running job immediately:
  *   node chat-bridge.js --server http://127.0.0.1:8787 --token SECRET --job-id job-... --steer "..."
+ *
+ * Guidelines (review jobs):
+ *   node chat-bridge.js --job-id job-... --guideline-replace ./g.md
+ *   node chat-bridge.js --job-id job-... --guideline-append ./g.md
  *
  * Change typing speed on a running job (ms per key, characters per keystroke):
  *   node chat-bridge.js --server http://127.0.0.1:8787 --token SECRET --job-id job-... --delay 40 --chunk 2
@@ -80,18 +89,91 @@ async function streamEvents(server, token, jobId) {
   return finalStatus;
 }
 
+async function postJson(url, token, body) {
+  const headers = { "content-type": "application/json" };
+  if (token) headers.authorization = `Bearer ${token}`;
+  const res = await fetch(url, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(body || {}),
+  });
+  const data = await res.json().catch(() => ({}));
+  return { ok: res.ok, status: res.status, data };
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   const server = String(args.server || process.env.REMOTE_TYPIST_SERVER || "http://127.0.0.1:8787").replace(/\/$/, "");
   const token = args.token || process.env.REMOTE_TYPIST_TOKEN;
-  if (!token) throw new Error("Provide --token or REMOTE_TYPIST_TOKEN");
+  const controlUrl = String(args["control-url"] || process.env.REMOTE_TYPIST_CONTROL_URL || "").replace(/\/$/, "");
+  const kind = typeof args.kind === "string" ? args.kind : undefined;
 
-  let problem = args.problem || "";
+  let plan;
+  if (args["plan-file"]) {
+    plan = JSON.parse(fs.readFileSync(path.resolve(args["plan-file"]), "utf8"));
+    if (plan && plan.plan && plan.kind) {
+      // Full envelope file (operator-plan-examples style).
+      if (!kind) args.kind = plan.kind;
+      if (!args.problem && !args.prompt && plan.prompt) args.problem = plan.prompt;
+      plan = plan.plan;
+    }
+  }
+
+  if (args.observe) {
+    const observeKind = kind || "vscode-coding";
+    if (controlUrl) {
+      const res = await postJson(`${controlUrl}/api/control/observe`, null, {
+        kind: observeKind,
+        paths: args.paths ? String(args.paths).split(",") : [],
+      });
+      if (!res.ok) throw new Error(`observe failed: ${JSON.stringify(res.data)}`);
+      console.log(JSON.stringify(res.data, null, 2));
+      return;
+    }
+    if (!token) throw new Error("Provide --token or REMOTE_TYPIST_TOKEN for friend observe");
+    const res = await postJson(`${server}/api/observe`, token, {
+      kind: observeKind,
+      paths: args.paths ? String(args.paths).split(",") : [],
+    });
+    if (!res.ok) throw new Error(`observe failed: ${JSON.stringify(res.data)}`);
+    console.log(JSON.stringify(res.data, null, 2));
+    return;
+  }
+
+  if (args["guideline-replace"] || args["guideline-append"]) {
+    if (!args["job-id"]) throw new Error("--job-id is required with guideline flags");
+    const mode = args["guideline-replace"] ? "replace" : "append";
+    const file = args["guideline-replace"] || args["guideline-append"];
+    const text = fs.readFileSync(path.resolve(file), "utf8");
+    if (controlUrl) {
+      const res = await postJson(`${controlUrl}/api/control/guideline`, null, {
+        jobId: args["job-id"],
+        mode,
+        text,
+      });
+      if (!res.ok) throw new Error(`guideline failed: ${JSON.stringify(res.data)}`);
+      console.log(JSON.stringify(res.data, null, 2));
+      return;
+    }
+    if (!token) throw new Error("Provide --token or REMOTE_TYPIST_TOKEN");
+    const res = await postJson(
+      `${server}/api/job/${encodeURIComponent(args["job-id"])}/guideline`,
+      token,
+      { mode, text }
+    );
+    if (!res.ok) throw new Error(`guideline failed: ${JSON.stringify(res.data)}`);
+    console.log(JSON.stringify(res.data, null, 2));
+    return;
+  }
+
+  if (!token && !controlUrl) throw new Error("Provide --token or REMOTE_TYPIST_TOKEN");
+
+  let problem = args.problem || args.prompt || "";
   if (args["problem-file"]) {
     problem = fs.readFileSync(path.resolve(args["problem-file"]), "utf8");
   }
-  if (!problem && !args.steer && !args["job-id"]) {
-    throw new Error("Provide --problem, --problem-file, or --steer with --job-id");
+  if (!problem && !args.steer && !args["job-id"] && !plan) {
+    throw new Error("Provide --problem, --problem-file, --plan-file, or --steer with --job-id");
   }
 
   // Change typing speed on a running job: --job-id job-... --delay 40 [--chunk 2]
@@ -114,17 +196,19 @@ async function main() {
     if (!args.steer && !problem) return;
   }
 
-  if (args["job-id"] && (args.steer || problem)) {
+  if (args["job-id"] && (args.steer || problem || plan)) {
     const jobId = args["job-id"];
     const prompt = args.steer || problem;
     console.log(`→ steering ${jobId} on ${server}`);
+    const payload = { problem: prompt, prompt };
+    if (plan) payload.plan = plan;
     const res = await fetch(`${server}/api/job/${jobId}/steer`, {
       method: "POST",
       headers: {
         authorization: `Bearer ${token}`,
         "content-type": "application/json",
       },
-      body: JSON.stringify({ problem: prompt, prompt }),
+      body: JSON.stringify(payload),
     });
     const body = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(`steer failed: ${JSON.stringify(body)}`);
@@ -136,9 +220,38 @@ async function main() {
     return;
   }
 
+  if (controlUrl && (kind || plan)) {
+    const envelope = {
+      kind: kind || "vscode-coding",
+      prompt: problem,
+      problem,
+      plan,
+      planSource: plan ? "operator" : undefined,
+    };
+    console.log(`→ starting via control door ${controlUrl}`);
+    const res = await postJson(`${controlUrl}/api/control/start`, null, envelope);
+    if (!res.ok) throw new Error(`start failed: ${JSON.stringify(res.data)}`);
+    console.log(`jobId=${res.data.jobId}`);
+    if (res.data.kind === "architecture") {
+      console.log(JSON.stringify({ package: Boolean(res.data.package), error: res.data.error }, null, 2));
+      return;
+    }
+    if (args.watch !== "false" && res.data.jobId && token) {
+      const status = await streamEvents(server, token, res.data.jobId);
+      process.exit(status === "success" ? 0 : 1);
+    }
+    return;
+  }
+
   const templatePath = path.resolve(args.job || path.join(__dirname, "example-job.json"));
   const job = JSON.parse(fs.readFileSync(templatePath, "utf8"));
   job.problem = problem;
+  job.prompt = problem;
+  if (kind) job.kind = kind;
+  if (plan) {
+    job.plan = plan;
+    job.planSource = "operator";
+  }
 
   console.log(`→ starting job on ${server}`);
   const res = await fetch(`${server}/api/job`, {

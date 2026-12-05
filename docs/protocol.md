@@ -84,6 +84,17 @@ Auth: `Authorization: Bearer <token>` matching `remoteTypist.token` (or the runt
 - `POST /api/proxy/job/:id/{steer,pause,resume,cancel,ask,options}`
 - `POST /api/proxy/job/:id/events` — SSE, each event enriched with `narration: { en, fr }`
 
+## Operator control door
+
+Planner API (token from `.env`, not the request body):
+
+- `POST /api/control/observe`
+- `POST /api/control/start`
+- `POST /api/control/steer|pause|resume|cancel|guideline`
+- `GET /api/control/status`
+
+Friend observe: `POST /api/observe` on the friend listener (kind + optional paths).
+
 UI code must keep using **relative** `/api/...` paths so web and Electron share one client.
 
 ## Common event types

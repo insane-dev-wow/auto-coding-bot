@@ -7,6 +7,7 @@ const { assemblePackage } = require("./stages/package");
 const { analyze } = require("./stages/analyze");
 const { generateUml } = require("./stages/uml");
 const { generateNarration } = require("./stages/narration");
+const { coercePackage } = require("./parse-package");
 const { toExcalidraw } = require("./renderers/excalidraw");
 const {
   DEFAULT_BASE_URL,
@@ -15,7 +16,9 @@ const {
 
 /**
  * @param {{
- *   problem: string,
+ *   problem?: string,
+ *   prompt?: string,
+ *   plan?: object,
  *   options?: object,
  *   apiKey?: string,
  *   baseUrl?: string,
@@ -23,11 +26,15 @@ const {
  * }} job
  */
 async function runPipeline(job) {
-  const problem = job && typeof job.problem === "string" ? job.problem.trim() : "";
-  if (!problem) {
+  const problem = String(
+    (job && (job.problem || job.prompt)) || ""
+  ).trim();
+  const hasOperatorPlan = job && job.plan && typeof job.plan === "object";
+
+  if (!problem && !hasOperatorPlan) {
     return { step: STEPS.INPUT, package: null, error: "problem required" };
   }
-  if (!job.apiKey) {
+  if (!hasOperatorPlan && !job.apiKey) {
     return {
       step: STEPS.ANALYZE,
       package: null,
@@ -36,13 +43,15 @@ async function runPipeline(job) {
   }
 
   try {
-    const pack = await analyze({
-      problem,
-      options: job.options || {},
-      apiKey: job.apiKey,
-      baseUrl: job.baseUrl || DEFAULT_BASE_URL,
-      model: job.model || DEFAULT_MODEL,
-    });
+    const pack = hasOperatorPlan
+      ? coercePackage(job.plan)
+      : await analyze({
+        problem,
+        options: job.options || {},
+        apiKey: job.apiKey,
+        baseUrl: job.baseUrl || DEFAULT_BASE_URL,
+        model: job.model || DEFAULT_MODEL,
+      });
 
     const diagrams = await generateUml({ package: pack });
     const narration = await generateNarration({ package: pack });
@@ -58,6 +67,7 @@ async function runPipeline(job) {
       narration,
       whiteboard,
       error: null,
+      planSource: hasOperatorPlan ? "operator" : "llm",
     };
   } catch (err) {
     return {
