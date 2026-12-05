@@ -102,7 +102,7 @@ Detailed docs: [`docs/architecture.md`](docs/architecture.md), [`docs/protocol.m
 | `runtimes/vscode-bot/toolchains.js` | Language/toolchain detection (no VS Code dependency) |
 | `runtimes/vscode-bot/typing-rhythm.js` | Inter-key timing + neighbouring-key slips |
 | `runtimes/vscode-bot/typing-plan.js` | Frame-first typing order |
-| `runtimes/vscode-bot/human-input.js` | OS mouse backends + `planPath` |
+| `packages/human-input` | Shared OS mouse/keyboard backends + `planPath` / `dragSelect` (vscode + browser) |
 | `runtimes/chrome-bot/` | Chrome bot stub (uses code-generator; actuators later) |
 | `runtimes/review-bot/` | Review bot empty stub |
 | `runtimes/architecture-bot/` | System design interview assist (LLM → PlantUML → Excalidraw; docs/architecture-bot.md) |

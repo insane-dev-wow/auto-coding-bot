@@ -12,7 +12,7 @@ A **runtime** accepts a Job, may call `@remote-typist/code-generator`, realizes 
 | Listener | `127.0.0.1:8787` |
 | Planner | `@remote-typist/code-generator` (`surface: "vscode"`) |
 | Actuation | Explorer, editor typing, OS mouse, terminal setup/build/test |
-| Helpers | `toolchains.js`, `typing-rhythm.js`, `typing-plan.js`, `human-input.js` |
+| Helpers | `toolchains.js`, `typing-rhythm.js`, `typing-plan.js`; OS input via `@remote-typist/human-input` |
 
 Default solve arc: AGENT.md §5–6.
 

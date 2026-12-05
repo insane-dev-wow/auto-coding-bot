@@ -1,0 +1,10 @@
+{
+  "name": "@remote-typist/human-input",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Shared OS mouse/keyboard backends for VS Code and browser actuation",
+  "main": "index.js",
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  }
+}

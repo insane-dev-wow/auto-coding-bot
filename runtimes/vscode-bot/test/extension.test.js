@@ -858,7 +858,7 @@ test("wayland and a missing pointer are not a human-hand session", () => {
   const wayland = describeInputUnavailable("linux", { XDG_SESSION_TYPE: "wayland" });
   assert.equal(wayland.humanHand, false);
   assert.equal(wayland.reason, "wayland");
-  assert.match(wayland.note, /Editing continues/);
+  assert.match(wayland.note, /VS Code editing can continue|Editing continues/);
   const display = describeInputUnavailable("linux", { WAYLAND_DISPLAY: "wayland-0" });
   assert.equal(display.humanHand, false);
   assert.equal(display.reason, "wayland");
