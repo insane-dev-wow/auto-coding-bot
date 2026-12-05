@@ -49,9 +49,19 @@ const {
   summarizeFilesForModel,
   generatePlan,
   draftSolutionFiles,
+  clampPlanSteps,
   DEFAULT_BASE_URL,
   DEFAULT_MODEL,
 } = CodeGen;
+
+function loadCore() {
+  try {
+    return require("@remote-typist/core");
+  } catch (_) {
+    return require("./vendor/core");
+  }
+}
+const { validateJob, validatePlan, DEFAULT_KIND } = loadCore();
 
 const SECRET_KEY = "remoteTypist.llmApiKey";
 const SUDO_SECRET = "remoteTypist.sudoPassword";
@@ -1163,6 +1173,27 @@ async function handleRequest(req, res) {
     });
   }
 
+  if (url.pathname === "/api/observe" && req.method === "POST") {
+    let body;
+    try {
+      body = JSON.parse(await readBody(req) || "{}");
+    } catch (err) {
+      return json(res, 400, { error: `invalid JSON: ${err.message}` });
+    }
+    const root = effectiveRoot(body.repo);
+    const files = snapshotFiles(
+      Array.isArray(body.paths) ? body.paths.map((p) => ({ path: String(p) })) : [],
+      root
+    );
+    const scanned = files.length ? files : scanWorkspaceFiles(root);
+    return json(res, 200, {
+      kind: body.kind || DEFAULT_KIND,
+      repoRoot: root,
+      tree: buildRepoTree(scanned),
+      files: Object.fromEntries(scanned.map((f) => [f.path, f.content])),
+    });
+  }
+
   if (url.pathname === "/api/job" && req.method === "POST") {
     let body;
     try {
@@ -1170,17 +1201,37 @@ async function handleRequest(req, res) {
     } catch (err) {
       return json(res, 400, { error: `invalid JSON: ${err.message}` });
     }
+    const check = validateJob(body, { requirePlanForArchitecture: true });
+    if (!check.ok) {
+      return json(res, 400, { error: check.error, message: check.message });
+    }
+    body = check.job;
     if (!body.problem || typeof body.problem !== "string") {
       return json(res, 400, { error: "problem is required" });
+    }
+    // Friend mouse jobs are vscode-coding / pad kinds routed here; reject non-coding kinds.
+    if (body.kind && body.kind !== "vscode-coding" && body.kind !== "pad-live-coding") {
+      return json(res, 400, {
+        error: "wrong_runtime",
+        message: `kind ${body.kind} is not handled by vscode-bot`,
+      });
     }
     const active = activeJobId ? jobs.get(activeJobId) : null;
     if (active && !isFinished(active)) {
       return json(res, 409, { error: "another job is already running on this machine", jobId: activeJobId });
     }
     const jobId = `job-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    jobs.set(jobId, { status: "queued", events: [], problem: body.problem, opts: null, liveOptions: {} });
+    jobs.set(jobId, {
+      status: "queued",
+      events: [],
+      problem: body.problem,
+      kind: body.kind || DEFAULT_KIND,
+      operatorPlan: Boolean(body.plan),
+      opts: null,
+      liveOptions: {},
+    });
     activeJobId = jobId;
-    json(res, 202, { jobId, status: "queued" });
+    json(res, 202, { jobId, status: "queued", kind: body.kind || DEFAULT_KIND });
     runJob(jobId, body).catch((err) => publish(jobId, { type: "error", message: String(err) }));
     return;
   }
@@ -1222,8 +1273,16 @@ async function handleRequest(req, res) {
     }
     const problem = typeof patch.problem === "string" ? patch.problem.trim() : "";
     const prompt = typeof patch.prompt === "string" ? patch.prompt.trim() : "";
-    if (!problem && !prompt) {
-      return json(res, 400, { error: "problem or prompt is required" });
+    const hasPlan = patch.plan != null && typeof patch.plan === "object";
+    if (!problem && !prompt && !hasPlan) {
+      return json(res, 400, { error: "problem, prompt, or plan is required" });
+    }
+    if (hasPlan) {
+      const kind = record.kind || DEFAULT_KIND;
+      const planCheck = validatePlan(kind === "pad-live-coding" ? "pad-live-coding" : "vscode-coding", patch.plan);
+      if (!planCheck.ok) {
+        return json(res, 400, { error: planCheck.error, message: planCheck.message });
+      }
     }
     if (problem) {
       record.problem = problem;
@@ -1236,6 +1295,7 @@ async function handleRequest(req, res) {
     record.pendingSteer = {
       prompt: prompt || "",
       problem: record.problem || problem,
+      plan: hasPlan ? patch.plan : undefined,
       at: new Date().toISOString(),
     };
     interrupted.add(jobId);
@@ -1245,8 +1305,9 @@ async function handleRequest(req, res) {
       prompt: prompt || "",
       preview: (prompt || record.problem || "").slice(0, 180),
       immediate: true,
+      hasPlan,
     });
-    return json(res, 202, { jobId, status: "steering", interrupted: true });
+    return json(res, 202, { jobId, status: "steering", interrupted: true, hasPlan });
   }
 
   const eventMatch = url.pathname.match(/^\/api\/job\/([^/]+)\/events$/);
@@ -3308,9 +3369,20 @@ async function runJob(jobId, body) {
         });
       }
     }
-    const apiKey = await context.secrets.get(SECRET_KEY);
-    if (!apiKey) {
-      throw new Error("LLM API key is not set on the friend's computer. Run: Remote Typist: Set LLM API Key");
+    let operatorPlanMode = Boolean(body.plan && typeof body.plan === "object");
+    if (jobRecord) jobRecord.operatorPlan = operatorPlanMode;
+    let apiKey = null;
+    if (!operatorPlanMode) {
+      apiKey = await context.secrets.get(SECRET_KEY);
+      if (!apiKey) {
+        throw new Error("LLM API key is not set on the friend's computer. Run: Remote Typist: Set LLM API Key");
+      }
+    } else {
+      bus({
+        type: "plan.source",
+        source: "operator",
+        message: "Executing operator plan; friend LLM planning is skipped.",
+      });
     }
 
     const opts = Object.assign(
@@ -3390,11 +3462,19 @@ async function runJob(jobId, body) {
           type: "prompt.applied",
           prompt: steer.prompt || "",
           preview: (steer.prompt || steer.problem || "").slice(0, 180),
+          hasPlan: Boolean(steer.plan),
         });
+        if (steer.plan) {
+          body.plan = steer.plan;
+          operatorPlanMode = true;
+          if (jobRecord) jobRecord.operatorPlan = true;
+        }
       }
 
       const problemNow = (jobs.get(jobId) && jobs.get(jobId).problem) || body.problem;
-      await publishDraftForProblem(jobId, root, problemNow, apiKey, llmBaseUrl, opts.model, bus);
+      if (!operatorPlanMode) {
+        await publishDraftForProblem(jobId, root, problemNow, apiKey, llmBaseUrl, opts.model, bus);
+      }
       if (cancelled.has(jobId)) break;
 
       bus({ type: "round.start", round, maxRounds: opts.maxRounds + steerBonus });
@@ -3412,27 +3492,45 @@ async function runJob(jobId, body) {
 
       const record = jobs.get(jobId);
       const liveProblem = (record && record.problem) || body.problem;
-      // While the plan is being worked out the cursor shifts now and then instead of freezing.
-      const stopThinkingDrift = startIdleDrift(bus, editorPoint, "editor");
       let plan;
-      try {
-        plan = await askLLM({
-          problem: liveProblem,
-          files,
-          feedback,
-          round,
-          maxRounds: opts.maxRounds + steerBonus,
-          apiKey,
-          baseUrl: llmBaseUrl,
-          model: opts.model,
-          repoTree,
-          verification: describeVerification(body, root),
-          // The scripted first-failure instructions go out only when that option is on.
-          scriptedFailure: opts.requireFailThenPass !== false && opts.maxRounds > 1,
-          targetSolution: (jobs.get(jobId) && jobs.get(jobId).draftSolution) || null,
-        });
-      } finally {
-        await stopThinkingDrift();
+      if (operatorPlanMode) {
+        const sourcePlan = (steer && steer.plan) || (round === 1 ? body.plan : null);
+        if (!sourcePlan) {
+          bus({
+            type: "error",
+            message: "Operator plan mode needs a new plan via steer; friend LLM re-plan is disabled.",
+          });
+          bus({
+            type: "job.done",
+            status: "failed",
+            summary: "Operator plan exhausted; send a new plan via steer.",
+          });
+          return;
+        }
+        plan = clampPlanSteps({ ...sourcePlan, steps: [...(sourcePlan.steps || [])] }, files);
+        bus({ type: "plan.source", source: "operator", round });
+      } else {
+        // While the plan is being worked out the cursor shifts now and then instead of freezing.
+        const stopThinkingDrift = startIdleDrift(bus, editorPoint, "editor");
+        try {
+          plan = await askLLM({
+            problem: liveProblem,
+            files,
+            feedback,
+            round,
+            maxRounds: opts.maxRounds + steerBonus,
+            apiKey,
+            baseUrl: llmBaseUrl,
+            model: opts.model,
+            repoTree,
+            verification: describeVerification(body, root),
+            // The scripted first-failure instructions go out only when that option is on.
+            scriptedFailure: opts.requireFailThenPass !== false && opts.maxRounds > 1,
+            targetSolution: (jobs.get(jobId) && jobs.get(jobId).draftSolution) || null,
+          });
+        } finally {
+          await stopThinkingDrift();
+        }
       }
 
       if (!plan.steps.length) {
@@ -3856,5 +3954,6 @@ module.exports = {
     reconcileDocument, setHumanInputForTest, readGlyphMetrics,
     aimAtDiagnostic, explorerRowPoint, useIntegratedTerminal, runTypedCommand,
     placeCaret, pressEditorChar, charLanded, ensureHeldSyntax, setSudoTicketForTest,
+    askLLM, clampPlanSteps, runJob,
   },
 };

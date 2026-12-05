@@ -869,3 +869,87 @@ test("wayland and a missing pointer are not a human-hand session", () => {
   assert.equal(win.humanHand, false);
   assert.equal(win.reason, "no-backend");
 });
+
+test("unknown kind is rejected and observe returns the repo tree", async () => {
+  settings.token = "s3cret-token";
+  const token = "s3cret-token";
+  const bad = await call("POST", "/api/job", { token, body: { kind: "nope", prompt: "x", plan: {} } });
+  assert.equal(bad.status, 400);
+  assert.equal(bad.data.error, "unknown_kind");
+
+  fs.writeFileSync(path.join(workspaceDir, "observe-me.js"), "export const n = 1;\n");
+  const observed = await call("POST", "/api/observe", {
+    token,
+    body: { kind: "vscode-coding", paths: ["observe-me.js"] },
+  });
+  assert.equal(observed.status, 200);
+  assert.match(observed.data.tree, /observe-me\.js/);
+  assert.match(observed.data.files["observe-me.js"], /export const n/);
+});
+
+test("operator plan skips the friend LLM key and askLLM", async () => {
+  settings.token = "s3cret-token";
+  const token = "s3cret-token";
+  const realFetch = global.fetch;
+  let llmHits = 0;
+  global.fetch = async (url, init) => {
+    if (String(url).includes("/chat/completions")) {
+      llmHits += 1;
+      throw new Error("askLLM must not be called for operator plans");
+    }
+    return realFetch(url, init);
+  };
+
+  try {
+    const created = await call("POST", "/api/job", {
+      token,
+      body: {
+        kind: "vscode-coding",
+        prompt: "write hello.js",
+        planSource: "operator",
+        plan: {
+          commentary: "I am writing a tiny hello file from the operator plan.",
+          steps: [
+            {
+              file: "hello-from-plan.js",
+              startLine: 1,
+              endLine: 1,
+              text: "console.log(\"hello\");\n",
+              reason: "Small surgical create.",
+              undoBefore: 0,
+            },
+          ],
+          highlights: [],
+          done: true,
+          finalMessage: "done",
+        },
+        options: {
+          autoSetup: false,
+          forceTypoOnce: false,
+          requireFailThenPass: false,
+          maxRounds: 1,
+          humanize: false,
+          typingDelayMs: 1,
+        },
+      },
+    });
+    assert.equal(created.status, 202);
+    assert.equal(created.data.kind, "vscode-coding");
+    const id = created.data.jobId;
+    const record = extension._test.jobs.get(id);
+
+    // Never release the SecretStorage promise — operator plans must not await it.
+    await waitFor(() => record.events.some((event) => event.type === "plan.source"));
+    assert.equal(llmHits, 0);
+    assert.equal(record.operatorPlan, true);
+
+    await waitFor(() => record.status === "success" || record.status === "failed");
+    assert.equal(llmHits, 0);
+    assert.ok(
+      record.events.some((event) => event.type === "plan" && event.steps >= 1),
+      "operator plan was published"
+    );
+  } finally {
+    global.fetch = realFetch;
+  }
+});
