@@ -8,7 +8,7 @@ const { analyze } = require("./stages/analyze");
 const { generateUml } = require("./stages/uml");
 const { generateNarration } = require("./stages/narration");
 const { coercePackage } = require("./parse-package");
-const { toExcalidraw } = require("./renderers/excalidraw");
+const { renderWhiteboard } = require("./renderers/interface");
 const {
   DEFAULT_BASE_URL,
   DEFAULT_MODEL,
@@ -55,7 +55,7 @@ async function runPipeline(job) {
 
     const diagrams = await generateUml({ package: pack });
     const narration = await generateNarration({ package: pack });
-    const whiteboard = await toExcalidraw(pack);
+    const whiteboard = await renderWhiteboard(pack, (job.options && job.options.whiteboardRenderer) || "excalidraw");
     const assembled = assemblePackage(pack);
     assembled.whiteboardBoxes = pack.whiteboardBoxes || [];
 

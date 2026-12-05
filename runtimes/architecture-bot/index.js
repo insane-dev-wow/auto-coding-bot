@@ -19,6 +19,12 @@ const {
   SAMPLE_HIGH_LEVEL,
 } = require("./renderers/plantuml");
 const { toExcalidraw, EXCALIDRAW_URL } = require("./renderers/excalidraw");
+const {
+  listWhiteboardRenderers,
+  getWhiteboardRenderer,
+  renderWhiteboard,
+  buildWhiteboardScene,
+} = require("./renderers/interface");
 const { extractArchitectureJson, coercePackage } = require("./parse-package");
 
 module.exports = {
@@ -41,6 +47,10 @@ module.exports = {
   SAMPLE_HIGH_LEVEL,
   toExcalidraw,
   EXCALIDRAW_URL,
+  listWhiteboardRenderers,
+  getWhiteboardRenderer,
+  renderWhiteboard,
+  buildWhiteboardScene,
   extractArchitectureJson,
   coercePackage,
 };
