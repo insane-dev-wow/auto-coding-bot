@@ -67,7 +67,7 @@ Rules:
   - startLine and endLine are 1-based and INCLUSIVE.
   - "undoBefore": n means press Ctrl+Z n times before this step (use when correcting your own previous edit).
   - Never rewrite a whole file in one step unless the file is tiny.
-  - "highlights" is normally an empty list. Only when previousRound says the operator changed the requirement, list up to two places in EXISTING files that the change is about, as { "file": "...", "startLine": 1, "endLine": 3, "note": "one sentence said while pointing at it" }. They are shown to the person following before you edit.
+  - "highlights" is normally an empty list. Only when previousRound says the operator changed the requirement, list every place in EXISTING files that the change is about (no count cap), as { "file": "...", "startLine": 1, "endLine": 3, "note": "one sentence said while pointing at it" }. They are shown to the person following before you edit.
   - If build/test output is provided, fix exactly what failed.
   - Set "done": true only when you expect build and tests to pass and the problem is solved.`;
 

@@ -3633,11 +3633,11 @@ Return ONLY one JSON object. Strict JSON, double quotes, no markdown fences:
 }
 
 Rules:
-  - "highlights" lists at most three places in the existing files that the answer rests on, in the order you would point at them. Use an empty list when the answer is not about a specific part of the code.
+  - "highlights" lists every place in the existing files that the answer rests on, in the order you would point at them. Use as many as needed to convince the reader. Use an empty list when the answer is not about a specific part of the code.
   - startLine and endLine are 1-based and inclusive and must exist in the file as shown. Keep each range tight: the lines that matter, not the whole function.
   - Do not make or propose edits here. If the question is really a request to change something, say what it would take and that it should be sent as a new requirement.`;
 
-/** Keep only well-formed highlight entries, at most three. */
+/** Keep only well-formed highlight entries. No count cap — use as many as the answer needs. */
 function sanitizeHighlights(list) {
   const out = [];
   for (const item of Array.isArray(list) ? list : []) {
@@ -3651,7 +3651,6 @@ function sanitizeHighlights(list) {
       endLine: Number.isFinite(endLine) && endLine >= startLine ? endLine : startLine,
       note: typeof item.note === "string" ? item.note.trim().slice(0, 600) : "",
     });
-    if (out.length >= 3) break;
   }
   return out;
 }

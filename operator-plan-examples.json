@@ -1,0 +1,138 @@
+{
+  "vscode-coding": {
+    "kind": "vscode-coding",
+    "prompt": "Add a slugify helper and a unit test.",
+    "planSource": "operator",
+    "plan": {
+      "commentary": "I am adding a small pure slugify helper so callers stay free of regex details.",
+      "steps": [
+        {
+          "file": "src/slugify.js",
+          "startLine": 1,
+          "endLine": 1,
+          "text": "export function slugify(value) {\n  if (typeof value !== \"string\") return \"\";\n  return value\n    .trim()\n    .toLowerCase()\n    .replace(/[^a-z0-9]+/g, \"-\")\n    .replace(/^-|-$/g, \"\");\n}\n",
+          "reason": "One pure function keeps the contract testable without a framework.",
+          "undoBefore": 0
+        },
+        {
+          "file": "src/slugify.test.js",
+          "startLine": 1,
+          "endLine": 1,
+          "text": "import { slugify } from \"./slugify.js\";\nimport assert from \"node:assert/strict\";\nimport test from \"node:test\";\n\ntest(\"slugify lowercases and hyphenates\", () => {\n  assert.equal(slugify(\"Hello World\"), \"hello-world\");\n});\n\ntest(\"slugify rejects non-strings\", () => {\n  assert.equal(slugify(null), \"\");\n});\n",
+          "reason": "Happy path plus a type edge so the helper stays honest.",
+          "undoBefore": 0
+        }
+      ],
+      "highlights": [],
+      "done": true,
+      "finalMessage": "Slugify helper and tests are in place."
+    }
+  },
+  "github-review": {
+    "kind": "github-review",
+    "prompt": "Walk the open GitHub file and explain the risky edges.",
+    "planSource": "operator",
+    "plan": {
+      "source": "github",
+      "adapter": "open-tab-host",
+      "selections": [
+        {
+          "id": "sel-1",
+          "file": "src/slugify.js",
+          "startLine": 8,
+          "endLine": 8,
+          "explanation": {
+            "ko": "이 줄에서 비문자열 입력을 빈 문자열로 처리합니다.",
+            "en": "This line turns non-string input into an empty string instead of throwing.",
+            "fr": "Cette ligne transforme une entrée non-chaîne en chaîne vide au lieu de lever une erreur."
+          }
+        },
+        {
+          "id": "sel-2",
+          "file": "src/slugify.js",
+          "startLine": 12,
+          "endLine": 14,
+          "explanation": {
+            "ko": "정규식이 연속 구분자를 하나의 하이픈으로 접습니다.",
+            "en": "The regex folds runs of separators into a single hyphen.",
+            "fr": "L'expression régulière regroupe les séparateurs en un seul tiret."
+          }
+        }
+      ]
+    }
+  },
+  "architecture": {
+    "kind": "architecture",
+    "prompt": "Design a URL shortener for an interview whiteboard.",
+    "planSource": "operator",
+    "plan": {
+      "problemUnderstanding": "Build a URL shortener that maps long URLs to short codes.",
+      "clarifications": "Assume read-heavy traffic and unique short codes.",
+      "requirements": "Create, redirect, and basic analytics.",
+      "capacity": "100M redirects/day peak.",
+      "architectureOverview": "API + cache + key-value store + analytics queue.",
+      "technology": "Node API, Redis cache, Postgres, Kafka.",
+      "umlHighLevel": "@startuml\nrectangle API\nrectangle Cache\nrectangle DB\nAPI --> Cache\nAPI --> DB\n@enduml",
+      "umlSequence": "@startuml\nAlice -> API: POST /shorten\nAPI -> DB: insert\n@enduml",
+      "umlEr": "@startuml\nentity Link {\n* id\n* code\n* url\n}\n@enduml",
+      "umlDeployment": "@startuml\nnode Web\nnode API\nnode DB\n@enduml",
+      "apiDesign": "POST /shorten, GET /:code",
+      "databaseDesign": "links(code PK, url, created_at)",
+      "interviewNarration": "I start from the redirect path because it dominates load.",
+      "scalability": "Cache hot codes; shard by code prefix later.",
+      "tradeoffs": "Postgres uniqueness vs a dedicated ID service.",
+      "interviewQa": [
+        {
+          "question": "How do you avoid collisions?",
+          "answer": "Unique index on code plus retry on insert conflict."
+        }
+      ],
+      "summary": "A simple API with cache-aside Redis and Postgres is enough for the interview.",
+      "whiteboardBoxes": ["Client", "API", "Redis", "Postgres", "Analytics"]
+    }
+  },
+  "pad-live-coding": {
+    "kind": "pad-live-coding",
+    "prompt": "Type a slugify function into the open pad editor.",
+    "planSource": "operator",
+    "plan": {
+      "surface": "pad-editor",
+      "commentary": "I will type a compact slugify into the open pad.",
+      "steps": [
+        {
+          "file": "pad-editor",
+          "startLine": 1,
+          "endLine": 1,
+          "text": "function slugify(value) {\n  if (typeof value !== \"string\") return \"\";\n  return value.trim().toLowerCase().replace(/[^a-z0-9]+/g, \"-\").replace(/^-|-$/g, \"\");\n}\n",
+          "reason": "A single function is enough for the pad prompt.",
+          "undoBefore": 0
+        }
+      ],
+      "highlights": [],
+      "done": true,
+      "finalMessage": "Pad editor now holds the slugify function."
+    }
+  },
+  "pad-review": {
+    "kind": "pad-review",
+    "prompt": "Review the open pad solution aloud.",
+    "planSource": "operator",
+    "plan": {
+      "source": "pad",
+      "adapter": "open-tab-host",
+      "selections": [
+        {
+          "id": "sel-1",
+          "file": "pad-editor",
+          "startLine": 2,
+          "endLine": 3,
+          "explanation": {
+            "ko": "가드 절이 타입 오류를 조용히 처리합니다.",
+            "en": "The guard clause quietly handles type mistakes.",
+            "fr": "La clause de garde gère silencieusement les erreurs de type."
+          }
+        }
+      ]
+    }
+  }
+}

@@ -10,27 +10,52 @@ Source of truth for constants: `packages/core/protocol.js` (`@remote-typist/core
 | Operator UI | `8790` | Shared web/desktop control UI |
 | Mock friend | `8788` | Local protocol mock (`local-sender/mock-server.js`) |
 
-## Bot kinds
+## Bot kinds (runtime)
 
 ```text
 vscode | chrome | review | architecture
 ```
 
-Default: `vscode`. Unknown values normalize to `vscode` via `normalizeJob()`.
+Legacy `bot` field: unknown values still normalize to `vscode`. Prefer operator `kind` below.
+
+## Operator job kinds
+
+```text
+vscode-coding | github-review | architecture | pad-live-coding | pad-review
+```
+
+| kind | runtime bot |
+|---|---|
+| `vscode-coding` | `vscode` |
+| `github-review` | `review` |
+| `architecture` | `architecture` |
+| `pad-live-coding` | `chrome` |
+| `pad-review` | `review` |
+
+Unknown `kind` is **rejected** (`400` / `unknown_kind`). It never falls back to `vscode`.
+
+A job with no `kind` and only `problem` / `prompt` is treated as `vscode-coding` (backward compatible).
 
 ## Job envelope
 
-Minimum field the operator requires today:
-
 ```json
 {
-  "bot": "vscode",
-  "problem": "…",
+  "kind": "vscode-coding",
+  "prompt": "the operator's original words",
+  "planSource": "operator",
+  "plan": {},
   "options": {}
 }
 ```
 
-Additional fields (`setup`, `build`, `test`, context files, etc.) remain valid for the VS Code runtime. New bots should keep `problem` + `options` and document their own option keys in `docs/runtimes.md`.
+- `problem` is an accepted alias of `prompt` (existing UI / chat-bridge).
+- When `plan` is present, the runtime executes it and must not call its own LLM to re-plan.
+- When `plan` is absent and `kind` is `vscode-coding`, friend-side planning stays as today.
+- When `plan` is absent for `github-review`, `pad-review`, `pad-live-coding`, or `architecture`, validation returns `plan_required` (architecture may self-plan only from the System design tab with `requirePlanForArchitecture: false`).
+
+Helpers: `validateJob`, `validatePlan`, `resolveKind`, `normalizeJob` in `packages/core/protocol.js`. Fixtures: `operator-plan-examples.json`.
+
+Additional fields (`setup`, `build`, `test`, context files, etc.) remain valid for the VS Code runtime. New bots should keep `prompt`/`problem` + `options` and document their own option keys in `docs/runtimes.md`.
 
 ## Friend control API
 

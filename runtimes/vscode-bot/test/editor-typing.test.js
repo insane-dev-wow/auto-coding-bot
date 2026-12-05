@@ -599,9 +599,10 @@ test("pointing at code selects exactly the lines named and reports each one", as
     { file: "src/slugify.js", startLine: 7, endLine: 9, note: "This is where non-strings are turned away." },
     { file: "other.txt", startLine: 2, note: "A single line." },
     { file: "missing.js", startLine: 1, endLine: 2, note: "Does not exist." },
-    { file: "src/slugify.js", startLine: 900, endLine: 950, note: "Past the end." }, // dropped: only three are kept
+    { file: "src/slugify.js", startLine: 900, endLine: 950, note: "Past the end." },
+    { file: "src/slugify.js", startLine: 1, endLine: 2, note: "Fourth place — no count cap." },
   ]);
-  assert.equal(highlights.length, 3);
+  assert.equal(highlights.length, 5);
 
   await showHighlights(root, highlights, { typingDelayMs: 1 }, (event) => {
     events.push(event);
@@ -612,7 +613,13 @@ test("pointing at code selects exactly the lines named and reports each one", as
   }, "answer");
 
   const shown = events.filter((event) => event.type === "answer.highlight");
-  assert.deepEqual(shown.map((e) => [e.path, e.startLine, e.endLine]), [["src/slugify.js", 7, 9], ["other.txt", 2, 2]]);
+  // missing.js is skipped; past-EOF range is clamped and still shown; no count cap.
+  assert.deepEqual(shown.map((e) => [e.path, e.startLine, e.endLine]), [
+    ["src/slugify.js", 7, 9],
+    ["other.txt", 2, 2],
+    ["src/slugify.js", JS_MODULE.split("\n").length, JS_MODULE.split("\n").length],
+    ["src/slugify.js", 1, 2],
+  ]);
   assert.equal(shown[0].note, "This is where non-strings are turned away.");
   // Lines 7–9 selected from the start of line 7 to the end of line 9 (zero-based 6..8).
   const lines = JS_MODULE.split("\n");
