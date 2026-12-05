@@ -2,6 +2,15 @@
   "name": "@remote-typist/review-bot",
   "version": "0.1.0",
   "private": true,
-  "description": "Friend runtime stub: coding review bot (not implemented yet)",
-  "main": "index.js"
+  "description": "Friend runtime: GitHub/pad review with Chrome eyes + OS mouse hand",
+  "main": "index.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "@remote-typist/core": "0.1.0",
+    "@remote-typist/human-input": "0.1.0",
+    "ws": "^8.18.0"
+  }
 }

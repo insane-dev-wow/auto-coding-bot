@@ -1,9 +1,14 @@
 /*
- * Review runtime bot — empty stub.
- * Implement later: Job/SSE control API + diff/review analysis (no typing required).
- * See docs/runtimes.md.
+ * Review runtime bot — GitHub / pad review via Chrome extension + OS mouse.
  */
+const { createExtensionBridge } = require("./extension-bridge");
+const { runReviewPlan } = require("./runner");
+const guidelines = require("./guidelines");
+
 module.exports = {
   bot: "review",
-  implemented: false,
+  implemented: true,
+  createExtensionBridge,
+  runReviewPlan,
+  guidelines,
 };

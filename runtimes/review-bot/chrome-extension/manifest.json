@@ -1,0 +1,32 @@
+{
+  "manifest_version": 3,
+  "name": "Remote Typist Review Eyes",
+  "version": "0.1.0",
+  "description": "Reads the already-open GitHub or pad tab for review-bot. Never moves the cursor or edits the page.",
+  "permissions": ["activeTab", "scripting"],
+  "host_permissions": [
+    "https://github.com/*",
+    "https://*.coderpad.io/*",
+    "https://*.codesignal.com/*",
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://github.com/*",
+        "https://*.coderpad.io/*",
+        "https://*.codesignal.com/*",
+        "<all_urls>"
+      ],
+      "js": ["adapters.js", "content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_title": "Remote Typist Review Eyes"
+  }
+}

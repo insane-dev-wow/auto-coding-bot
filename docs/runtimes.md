@@ -18,17 +18,22 @@ Default solve arc: AGENT.md §5–6.
 
 Deploy: `scripts/deploy-to-friend.ps1` (ships extension + `vendor/code-generator`).
 
-## Chrome (`bot: "chrome"`) — stub
+## Chrome (`bot: "chrome"`) — pad live coding
 
 Path: `runtimes/chrome-bot/`
 
-- Already depends on `@remote-typist/code-generator` (`surface: "chrome"`).
-- Actuators (tabs, DOM, forms) **not implemented**.
+- Shares `@remote-typist/code-generator` (`surface: "chrome"` / pad-editor).
+- Browser connection helper for `pad-live-coding` (types into the open pad via human-input).
 - Do not add Chrome branches inside `vscode-bot/extension.js`.
 
-## Review (`bot: "review"`) — empty stub
+## Review (`bot: "review"`) — implemented
 
-Path: `runtimes/review-bot/` — `implemented: false`.
+Path: `runtimes/review-bot/` — `github-review` / `pad-review`.
+
+- Job/SSE API (default `:8789`)
+- Chrome extension eyes: `chrome-extension/` ↔ WebSocket `:8791`
+- OS mouse hand: `@remote-typist/human-input` with `target: "browser"`
+- Guideline ledger: `~/.remote-typist/review-sessions/<jobId>/guidelines.json`
 
 ## Architecture (`bot: "architecture"`) — interview assist
 
