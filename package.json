@@ -10,7 +10,7 @@
     "runtimes/*"
   ],
   "scripts": {
-    "test": "npm run test --workspace=@remote-typist/core && npm run test --workspace=@remote-typist/code-generator && npm run test --workspace=remote-typist-sender && npm run test --workspace=remote-typist",
+    "test": "npm run test --workspace=@remote-typist/core && npm run test --workspace=@remote-typist/code-generator && npm run test --workspace=@remote-typist/human-input && npm run test --workspace=@remote-typist/review-bot && npm run test --workspace=@remote-typist/chrome-bot && npm run test --workspace=@remote-typist/architecture-bot && npm run test --workspace=remote-typist-sender && npm run test --workspace=remote-typist",
     "test:core": "npm run test --workspace=@remote-typist/core",
     "test:codegen": "npm run test --workspace=@remote-typist/code-generator",
     "test:sender": "npm run test --workspace=remote-typist-sender",
