@@ -77,6 +77,15 @@
     archNote: $("archNote"),
     archTabs: $("archTabs"),
     archNarration: $("archNarration"),
+    archBeatPanel: $("archBeatPanel"),
+    archBeatMeta: $("archBeatMeta"),
+    archBeatPhase: $("archBeatPhase"),
+    archBeatSpeak: $("archBeatSpeak"),
+    archBeatAsk: $("archBeatAsk"),
+    archBeatPoint: $("archBeatPoint"),
+    btnBeatPrev: $("btnBeatPrev"),
+    btnBeatNext: $("btnBeatNext"),
+    btnBeatRestart: $("btnBeatRestart"),
     btnArchRun: $("btnArchRun"),
     btnExcalidrawOpen: $("btnExcalidrawOpen"),
     btnExcalidrawDownload: $("btnExcalidrawDownload"),
@@ -93,6 +102,8 @@
 
   let diagramLinks = null;
   let architectureDiagrams = [];
+  let narrationBeats = [];
+  let narrationBeatIndex = 0;
   let excalidrawBoard = null;
   /** @type {"fit"|number} */
   let diagramZoom = "fit";
@@ -819,14 +830,92 @@
     setDiagramLinks(architectureDiagrams[0]);
   }
 
+  function diagramKeyForBeat(diagram) {
+    const raw = String(diagram || "").toLowerCase();
+    if (!raw) return null;
+    if (raw.includes("seq") || raw.includes("flow")) return "sequence";
+    if (raw.includes("er") || raw.includes("data") || raw.includes("db")) return "er";
+    if (raw.includes("deploy")) return "deployment";
+    if (raw.includes("high") || raw.includes("arch")) return "high-level";
+    return raw;
+  }
+
+  function selectDiagramForBeat(diagram) {
+    const want = diagramKeyForBeat(diagram);
+    if (!want || !architectureDiagrams.length) return;
+    const index = architectureDiagrams.findIndex((d) => {
+      const key = String(d.key || d.title || "").toLowerCase();
+      if (want === "high-level") return /high|overview|arch/.test(key);
+      if (want === "sequence") return /seq|flow/.test(key);
+      if (want === "er") return /er|entity|data|db|schema/.test(key);
+      if (want === "deployment") return /deploy/.test(key);
+      return key.includes(want);
+    });
+    if (index < 0) return;
+    const tabs = els.diagramKindTabs ? [...els.diagramKindTabs.querySelectorAll(".tab")] : [];
+    tabs.forEach((t, i) => t.classList.toggle("active", i === index));
+    setDiagramLinks(architectureDiagrams[index]);
+  }
+
+  function paintNarrationBeat() {
+    if (!els.archBeatPanel) return;
+    if (!narrationBeats.length) {
+      els.archBeatPanel.hidden = true;
+      return;
+    }
+    els.archBeatPanel.hidden = false;
+    const i = Math.max(0, Math.min(narrationBeatIndex, narrationBeats.length - 1));
+    narrationBeatIndex = i;
+    const beat = narrationBeats[i];
+    if (els.archBeatMeta) {
+      els.archBeatMeta.textContent = `${i + 1} / ${narrationBeats.length} · ~${beat.seconds || 18}s`;
+    }
+    if (els.archBeatPhase) {
+      els.archBeatPhase.textContent = `${beat.phase || "beat"}${beat.section ? ` — ${beat.section}` : ""}`;
+    }
+    if (els.archBeatSpeak) els.archBeatSpeak.textContent = beat.speak || "";
+    if (els.archBeatAsk) {
+      if (beat.ask) {
+        els.archBeatAsk.hidden = false;
+        els.archBeatAsk.textContent = `Ask interviewer: ${beat.ask}`;
+      } else {
+        els.archBeatAsk.hidden = true;
+        els.archBeatAsk.textContent = "";
+      }
+    }
+    if (els.archBeatPoint) {
+      if (beat.pointTo) {
+        els.archBeatPoint.hidden = false;
+        els.archBeatPoint.textContent = beat.diagram
+          ? `Point to: ${beat.pointTo} (${beat.diagram})`
+          : `Point to: ${beat.pointTo}`;
+      } else {
+        els.archBeatPoint.hidden = true;
+        els.archBeatPoint.textContent = "";
+      }
+    }
+    if (els.btnBeatPrev) els.btnBeatPrev.disabled = i <= 0;
+    if (els.btnBeatNext) els.btnBeatNext.disabled = i >= narrationBeats.length - 1;
+    selectDiagramForBeat(beat.diagram);
+  }
+
+  function setNarrationBeats(beats) {
+    narrationBeats = Array.isArray(beats) ? beats.filter((b) => b && b.speak) : [];
+    narrationBeatIndex = 0;
+    paintNarrationBeat();
+  }
+
   function showArchitecturePackage(result) {
     const pack = result.package || {};
     architectureDiagrams = Array.isArray(result.diagrams) ? result.diagrams.filter((d) => d.svgUrl) : [];
     excalidrawBoard = result.whiteboard || null;
     els.btnExcalidrawDownload.disabled = !(excalidrawBoard && excalidrawBoard.scene);
 
+    const beats = result.narrationBeats || pack.narrationBeats || [];
+    setNarrationBeats(beats);
+
     const sections = [
-      ["Narration", result.narration || pack.interviewNarration],
+      ["Full script", result.narration || pack.interviewNarration],
       ["Overview", pack.architectureOverview],
       ["Trade-offs", pack.tradeoffs],
       ["Summary", pack.summary],
@@ -861,9 +950,13 @@
     }
 
     renderDiagramKindTabs();
-    els.archNote.textContent = architectureDiagrams.length
-      ? `Package ready — ${architectureDiagrams.length} diagram(s). Open PlantUML / Excalidraw to present.`
-      : "Package ready, but no PlantUML diagrams were returned.";
+    // Re-apply beat diagram after tabs render.
+    if (narrationBeats.length) paintNarrationBeat();
+    els.archNote.textContent = narrationBeats.length
+      ? `Package ready — ${narrationBeats.length} interview beat(s), ${architectureDiagrams.length} diagram(s). Step through beats while you speak.`
+      : architectureDiagrams.length
+        ? `Package ready — ${architectureDiagrams.length} diagram(s). Open PlantUML / Excalidraw to present.`
+        : "Package ready, but no PlantUML diagrams were returned.";
   }
 
   async function previewDiagram() {
@@ -1009,6 +1102,39 @@
     runArchitecture().catch((err) => {
       els.archNote.textContent = err.message;
     });
+  });
+  if (els.btnBeatPrev) {
+    els.btnBeatPrev.addEventListener("click", () => {
+      narrationBeatIndex -= 1;
+      paintNarrationBeat();
+    });
+  }
+  if (els.btnBeatNext) {
+    els.btnBeatNext.addEventListener("click", () => {
+      narrationBeatIndex += 1;
+      paintNarrationBeat();
+    });
+  }
+  if (els.btnBeatRestart) {
+    els.btnBeatRestart.addEventListener("click", () => {
+      narrationBeatIndex = 0;
+      paintNarrationBeat();
+    });
+  }
+  window.addEventListener("keydown", (e) => {
+    if (!els.pageArchitecture || els.pageArchitecture.hidden) return;
+    if (!narrationBeats.length) return;
+    const tag = (e.target && e.target.tagName) || "";
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    if (e.key === "ArrowRight" || e.key === "n") {
+      e.preventDefault();
+      narrationBeatIndex += 1;
+      paintNarrationBeat();
+    } else if (e.key === "ArrowLeft" || e.key === "p") {
+      e.preventDefault();
+      narrationBeatIndex -= 1;
+      paintNarrationBeat();
+    }
   });
   els.btnExcalidrawOpen.addEventListener("click", openExcalidraw);
   els.btnExcalidrawDownload.addEventListener("click", downloadExcalidraw);

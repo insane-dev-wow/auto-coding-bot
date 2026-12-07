@@ -60,8 +60,9 @@ One Prompt box; Start / Send now / Pause / Resume / Cancel / Ask; Live EN+FR nar
 1. Tab open auto-loads a simple UML sample (no LLM)  
 2. Credentials: `local-sender/.env` (`ARCHITECTURE_LLM_API_KEY`, optional `ARCHITECTURE_LLM_BASE_URL` / `ARCHITECTURE_LLM_MODEL`)  
 3. Optional: paste problem → **Generate package**  
-4. **Open in PlantUML** / Preview / Download `.puml`  
-5. **Open Excalidraw** + **Download .excalidraw**
+4. Step **Interview beats** (Prev / Next) while speaking — not one long read  
+5. **Open in PlantUML** / Preview / Download `.puml`  
+6. **Open Excalidraw** + **Download .excalidraw**
 
 APIs:
 

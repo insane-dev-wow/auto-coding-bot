@@ -49,13 +49,18 @@ async function runPipeline(job) {
     const whiteboard = await toExcalidraw(pack);
     const assembled = assemblePackage(pack);
     assembled.whiteboardBoxes = pack.whiteboardBoxes || [];
+    assembled.narrationBeats = narration.beats || pack.narrationBeats || [];
+    if (!assembled.interviewNarration && narration.script) {
+      assembled.interviewNarration = narration.script;
+    }
 
     return {
       step: STEPS.PACKAGE,
       operatingRule: OPERATING_RULE,
       package: assembled,
       diagrams,
-      narration,
+      narration: narration.script,
+      narrationBeats: narration.beats,
       whiteboard,
       error: null,
     };

@@ -576,6 +576,44 @@ input[type="range"] {
   max-width: 100%;
 }
 
+.beat-panel {
+  margin-top: 1rem;
+  padding-top: 0.85rem;
+  border-top: 1px solid var(--line);
+}
+
+.beat-panel h2 {
+  margin: 0;
+}
+
+.beat-speak {
+  margin: 0.35rem 0 0.65rem;
+  font-size: 1.05rem;
+  line-height: 1.55;
+  color: var(--ink);
+  font-weight: 500;
+}
+
+.beat-ask {
+  margin: 0 0 0.55rem;
+  padding: 0.55rem 0.75rem;
+  border-left: 3px solid var(--blue);
+  background: var(--blue-soft);
+  color: var(--blue-deep);
+  font-size: 0.95rem;
+  line-height: 1.45;
+}
+
+.beat-point {
+  margin: 0 0 0.75rem;
+  font-size: 0.9rem;
+  color: var(--ink-soft);
+}
+
+.beat-controls {
+  margin-bottom: 0.75rem;
+}
+
 #state.state-running,
 #state.state-success { color: var(--blue); }
 #state.state-failed { color: var(--blue-deep); }

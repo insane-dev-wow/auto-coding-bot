@@ -151,8 +151,24 @@
           <button type="button" id="btnExcalidrawDownload" class="ghost" disabled>Download .excalidraw</button>
         </div>
         <p id="archNote" class="hint muted-line">A simple UML sample loads below with no LLM. Use Generate package only when you want a full LLM run.</p>
-        <div id="archTabs" class="tabs" hidden></div>
-        <pre id="archNarration" class="solution-code" hidden></pre>
+
+        <section id="archBeatPanel" class="beat-panel" hidden aria-label="Interview narration beats">
+          <div class="row between wrap gap">
+            <h2>Interview beats</h2>
+            <span id="archBeatMeta" class="diagram-zoom-label">—</span>
+          </div>
+          <p id="archBeatPhase" class="hint muted-line"></p>
+          <p id="archBeatSpeak" class="beat-speak"></p>
+          <p id="archBeatAsk" class="beat-ask" hidden></p>
+          <p id="archBeatPoint" class="beat-point" hidden></p>
+          <div class="row wrap gap beat-controls">
+            <button type="button" id="btnBeatPrev" class="secondary">Previous</button>
+            <button type="button" id="btnBeatNext" class="primary">Next</button>
+            <button type="button" id="btnBeatRestart" class="ghost">Restart</button>
+          </div>
+          <div id="archTabs" class="tabs" hidden></div>
+          <pre id="archNarration" class="solution-code" hidden></pre>
+        </section>
       </section>
 
       <section class="panel diagram-panel" aria-label="UML diagrams">

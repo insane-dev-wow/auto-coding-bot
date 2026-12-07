@@ -1,5 +1,6 @@
 const { stripCodeFences, extractBalancedObjects, parseJsonCandidate } = require("@remote-typist/code-generator");
 const { DELIVERABLES, emptyPackage } = require("./deliverables");
+const { ensureNarrationBeats, normalizeBeats } = require("./narration-beats");
 
 function extractArchitectureJson(text) {
   const trimmed = stripCodeFences(text);
@@ -61,7 +62,8 @@ function coercePackage(raw) {
     pack[item.key] = typeof v === "string" ? v.trim() : v == null ? null : String(v);
   }
   pack.whiteboardBoxes = normalizeWhiteboard(src.whiteboardBoxes);
-  return pack;
+  pack.narrationBeats = normalizeBeats(src.narrationBeats);
+  return ensureNarrationBeats(pack);
 }
 
 module.exports = {

@@ -61,5 +61,5 @@ Operator UI stays **one Prompt box** and Start / Send now / Pause / Resume / Can
 ## Security
 
 - Loopback by default; SSH tunnel / VPN to friend.
-- Shared Bearer token; LLM key only on friend `SecretStorage`.
-- See AGENT.md §8.
+- Shared Bearer token; VS Code bot LLM key on friend `SecretStorage`.
+- Architecture operator assist: `ARCHITECTURE_LLM_*` in `local-sender/.env` (see AGENT.md §8).

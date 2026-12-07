@@ -8,6 +8,8 @@ function assemblePackage(parts = {}) {
   for (const item of DELIVERABLES) {
     if (parts[item.key] != null) pack[item.key] = parts[item.key];
   }
+  if (Array.isArray(parts.narrationBeats)) pack.narrationBeats = parts.narrationBeats;
+  if (Array.isArray(parts.whiteboardBoxes)) pack.whiteboardBoxes = parts.whiteboardBoxes;
   return pack;
 }
 

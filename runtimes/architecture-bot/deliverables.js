@@ -16,7 +16,7 @@ const DELIVERABLES = Object.freeze([
   { id: 10, key: "umlDeployment", title: "Deployment UML" },
   { id: 11, key: "apiDesign", title: "API Design" },
   { id: 12, key: "databaseDesign", title: "Database Design" },
-  { id: 13, key: "interviewNarration", title: "Complete Interview Narration" },
+  { id: 13, key: "interviewNarration", title: "Complete Interview Narration (joined beats)" },
   { id: 14, key: "scalability", title: "Scalability & Reliability" },
   { id: 15, key: "tradeoffs", title: "Architectural Trade-offs" },
   { id: 16, key: "interviewQa", title: "10 Interview Questions & Answers" },

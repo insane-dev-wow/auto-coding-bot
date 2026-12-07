@@ -33,7 +33,7 @@ const PRACTICE_PROBLEMS = Object.freeze([
 
 /** Operating principle from the guide. */
 const OPERATING_RULE =
-  "One problem → one consistent architecture → multiple UML diagrams → one complete narration → interview-ready presentation. UML and narration must never contradict each other.";
+  "One problem → one consistent architecture → multiple UML diagrams → cue-card narration beats → interview-ready presentation. UML and narration must never contradict each other.";
 
 module.exports = {
   STEPS,

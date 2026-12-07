@@ -23,7 +23,19 @@ Shape:
   "umlDeployment": "PlantUML source",
   "apiDesign": "string",
   "databaseDesign": "string",
-  "interviewNarration": "Spoken professional English script. Include pointer cues like [Point to: API Gateway on high-level diagram]. Walk the diagrams.",
+  "narrationBeats": [
+    {
+      "id": "clarify-1",
+      "phase": "clarify|requirements|capacity|high-level|sequence|data|api|scale|tradeoffs|qa|summary",
+      "section": "short label for the UI",
+      "speak": "2–4 spoken sentences max (~12–25 seconds). One idea only.",
+      "ask": "optional question to the interviewer, or null",
+      "pointTo": "optional box/arrow label, or null",
+      "diagram": "high-level|sequence|er|deployment|null",
+      "seconds": 18
+    }
+  ],
+  "interviewNarration": "optional legacy join of beats; may be empty if narrationBeats is complete",
   "scalability": "string",
   "tradeoffs": "string",
   "interviewQa": [ { "question": "string", "answer": "string" } ],
@@ -36,7 +48,10 @@ Rules:
 - Each uml* field must be valid PlantUML (start with @startuml, end with @enduml).
 - Prefer clear component diagrams for high-level, sequence for request flow, entity-relationship for data, deployment for cloud/containers.
 - whiteboardBoxes: 5–12 short labels for Excalidraw practice (same architecture).
-- Keep narration conversational and skimmable during an interview.`;
+- narrationBeats is the primary interview script: 12–28 cue cards in real interview order (clarify → requirements → capacity → high-level boxes → one sequence flow → data → deep dive → trade-offs → closing).
+- One beat = one logic / one component / one question. Never dump a full essay into a single speak field.
+- When pointTo is set, diagram should match (high-level, sequence, er, or deployment).
+- Do NOT rely on interviewNarration alone; always fill narrationBeats.`;
 
 /** Low-token smoke test: one tiny diagram only. */
 const SYSTEM_PROMPT_SIMPLE = `You help with a quick architecture sketch test.
@@ -46,7 +61,10 @@ Shape:
 {
   "umlHighLevel": "short PlantUML with @startuml/@enduml — a few boxes and arrows only",
   "summary": "one or two short sentences",
-  "interviewNarration": "two short spoken sentences with one [Point to: ...] cue",
+  "narrationBeats": [
+    { "id": "hl-1", "phase": "high-level", "section": "Overview", "speak": "Client talks to API; API talks to DB.", "ask": null, "pointTo": "API", "diagram": "high-level", "seconds": 12 }
+  ],
+  "interviewNarration": "optional",
   "whiteboardBoxes": ["Client", "API", "DB"]
 }
 
@@ -73,9 +91,9 @@ function buildUserPrompt(problem, options = {}) {
     difficulty,
     requiredDiagrams: diagrams,
     operatingRule:
-      "One problem → one consistent architecture → multiple UML diagrams → one narration. UML and narration must never contradict each other.",
+      "One problem → one consistent architecture → multiple UML diagrams → cue-card narration beats. UML and narration must never contradict each other.",
     style:
-      "Be a real-time thinking partner: clarification questions, architecture options, PlantUML, trade-offs — ready to present.",
+      "Be a real-time interview coach: short speak beats the candidate can say one at a time, with optional ask + pointTo, not a single monologue.",
   });
 }
 

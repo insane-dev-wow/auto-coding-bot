@@ -1,13 +1,28 @@
 /*
- * STEP 3B — interview narration is produced in analyze(); validate shape here.
+ * STEP 3B — cue-card interview narration (beats), with legacy script fallback.
  */
+const {
+  ensureNarrationBeats,
+  beatsToScript,
+} = require("../narration-beats");
+
 async function generateNarration(ctx) {
-  const pack = ctx.package || {};
-  const text = pack.interviewNarration || pack.summary || pack.architectureOverview;
-  if (!text || !String(text).trim()) {
-    throw new Error("interview narration missing from architecture package");
+  const pack = ensureNarrationBeats(ctx.package || {});
+  const beats = Array.isArray(pack.narrationBeats) ? pack.narrationBeats : [];
+  if (!beats.length) {
+    throw new Error("interview narration beats missing from architecture package");
   }
-  return String(text).trim();
+  // Keep package in sync for assemblePackage / UI.
+  if (ctx.package && typeof ctx.package === "object") {
+    ctx.package.narrationBeats = beats;
+    if (!ctx.package.interviewNarration) {
+      ctx.package.interviewNarration = beatsToScript(beats);
+    }
+  }
+  return {
+    beats,
+    script: beatsToScript(beats),
+  };
 }
 
 module.exports = { generateNarration };

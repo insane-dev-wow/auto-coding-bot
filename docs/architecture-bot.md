@@ -39,7 +39,7 @@ STEP 4B Excalidraw export      ← renderers/excalidraw.js (open URL + .excalidr
 STEP 5  Final package          ← stages/package.js → job.done + solution-like artifact
 ```
 
-**Operating rule:** One problem → one architecture → multiple UML diagrams → one narration → no contradictions between UML and speech.
+**Operating rule:** One problem → one architecture → multiple UML diagrams → cue-card narration beats → no contradictions between UML and speech.
 
 ## Required UML set (per problem, as applicable)
 
@@ -66,7 +66,7 @@ Skip a diagram only when the problem truly does not need it; say so in assumptio
 | 10 | Deployment UML (PlantUML) |
 | 11 | API Design |
 | 12 | Database Design |
-| 13 | Complete Interview Narration |
+| 13 | Complete Interview Narration (joined from beats; primary = `narrationBeats[]`) |
 | 14 | Scalability & Reliability |
 | 15 | Architectural Trade-offs |
 | 16 | 10 Interview Questions & Answers |
@@ -74,17 +74,27 @@ Skip a diagram only when the problem truly does not need it; say so in assumptio
 
 Source of truth for ids: `runtimes/architecture-bot/deliverables.js`.
 
-## Narration rules (interview script)
+## Narration rules (interview cue cards)
 
 Distinct from operator Live EN/FR event narration, but both must stay consistent with the same architecture.
 
-Interview narration (deliverable 13) must:
+**Do not** generate one monologue to read end-to-end. Primary script is `narrationBeats[]` (see `narration-beats.js`):
 
-- Be natural, conversational professional **English** (interview speech)
-- Walk the diagrams step by step
-- Explain what each component does and why each technology was chosen
-- Describe request/data flow, scalability, fault tolerance, bottlenecks, trade-offs
-- Include **pointer cues** (which diagram / box to point at while speaking)
+| Field | Role |
+|---|---|
+| `phase` | `clarify` → `requirements` → `capacity` → `high-level` → `sequence` → `data` → `api` → `scale` → `tradeoffs` → `qa` → `summary` |
+| `speak` | 2–4 sentences (~12–25s). One idea only |
+| `ask` | Optional question to the interviewer (then pause) |
+| `pointTo` + `diagram` | Which box on which UML to gesture at |
+| `seconds` | Soft timing hint for the stepper UI |
+
+Rules:
+
+- Natural conversational professional **English**
+- One beat = one logic / one component / one question
+- Walk diagrams step by step via beats, not a single dump
+- Deliverable 13 `interviewNarration` is the **joined** fallback / copy text
+- Operator UI **Interview beats** stepper: Previous / Next / Restart (also ← → / p / n); syncs diagram tab when `diagram` is set
 
 Operator Live feed (when implemented) should still emit bilingual first-person lines for progress events (`architecture.analyze.start`, `architecture.uml.ready`, …) via `local-sender/narration.js` — progress chips only, not a second conflicting architecture story.
 
@@ -124,7 +134,8 @@ runtimes/architecture-bot/
   index.js              # bot entry + implemented: false
   workflow.js           # STEP constants
   deliverables.js       # ordered 1–17 schema
-  pipeline.js           # runPipeline stub (throws / returns not-implemented)
+  pipeline.js           # runPipeline (LLM → UML views → beats → Excalidraw)
+  narration-beats.js    # normalize / synthesize cue-card beats
   stages/
     analyze.js
     uml.js

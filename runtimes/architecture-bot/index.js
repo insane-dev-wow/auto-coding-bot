@@ -20,6 +20,12 @@ const {
 } = require("./renderers/plantuml");
 const { toExcalidraw, EXCALIDRAW_URL } = require("./renderers/excalidraw");
 const { extractArchitectureJson, coercePackage } = require("./parse-package");
+const {
+  PHASES,
+  normalizeBeats,
+  beatsToScript,
+  ensureNarrationBeats,
+} = require("./narration-beats");
 
 module.exports = {
   bot: BOT_KINDS.architecture,
@@ -43,4 +49,8 @@ module.exports = {
   EXCALIDRAW_URL,
   extractArchitectureJson,
   coercePackage,
+  PHASES,
+  normalizeBeats,
+  beatsToScript,
+  ensureNarrationBeats,
 };
